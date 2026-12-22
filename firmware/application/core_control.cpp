@@ -23,6 +23,8 @@
 #include "ch.h"
 #include "baseband_api.hpp"
 #include "core_control.hpp"
+
+#include <algorithm>
 #include "hal.h"
 #include "lpc43xx_cpp.hpp"
 #include "lz4.h"
@@ -37,6 +39,20 @@
 using namespace lpc43xx;
 using namespace portapack;
 
+static bool (*bundled_reloader)() = nullptr;
+static bool bundled_intact = false;
+
+void m4_set_bundled_reloader(bool (*reload)()) {
+    bundled_reloader = reload;
+    bundled_intact = reload != nullptr;
+}
+
+void m4_restore_bundled() {
+    if (bundled_reloader && !bundled_intact) {
+        bundled_intact = bundled_reloader();
+    }
+}
+
 // Start the M4 from an already-in-RAM chunk (either the SPI-flash image or one
 // read from the SD card). Both are the same on-disk chunk_t layout, so the load is
 // identical: LZ4-decompress into the M4 code region, remap, reset the M4.
@@ -45,6 +61,7 @@ static void m4_start_from_chunk(const spi_flash::chunk_t* chunk,
                                 const bool full_reset) {
     /* extract and initialize M4 code RAM */
     unlz4_len(&chunk->data[0], reinterpret_cast<void*>(to.base()), chunk->compressed_data_size);
+    bundled_intact = false;
 
     /* M4 core is assumed to be sleeping with interrupts off, so we can mess
      * with its address space and RAM without concern.
@@ -126,10 +143,19 @@ static msg_t m4_load_from_sd_thread(void* arg) {
     // chHeapAlloc is 8-byte aligned, so the uint32 chunk fields stay word-aligned.
     uint8_t* const raw = static_cast<uint8_t*>(chHeapAlloc(0x0, static_cast<size_t>(fsize)));
     if (!raw) return give_back(0);
-    const auto rd = f->read(raw, fsize);
-    if (!rd || rd.value() != fsize) {
-        chHeapFree(raw);
-        return give_back(0);
+    // In pieces. FatFs hands a whole-sector read to the card driver as one transfer
+    // up to the end of the cluster, and the SDIO driver takes 32 sectors at most
+    // (chDbgCheck "max transaction size"): on a card with clusters over 16 kB one
+    // read of an image over 16 kB stopped the device.
+    constexpr size_t piece = 8192;
+    for (size_t done = 0; done < static_cast<size_t>(fsize);) {
+        const size_t want = std::min(piece, static_cast<size_t>(fsize) - done);
+        const auto rd = f->read(raw + done, want);
+        if (!rd || rd.value() != want) {
+            chHeapFree(raw);
+            return give_back(0);
+        }
+        done += want;
     }
 
     // The header has to agree with the file before any of it is believed. The tag alone
@@ -182,20 +208,20 @@ static bool m4_init_from_sd(const spi_flash::image_tag_t image_tag,
     return true;
 }
 
-void m4_init(const spi_flash::image_tag_t image_tag, const memory::region_t to, const bool full_reset) {
+bool m4_init(const spi_flash::image_tag_t image_tag, const memory::region_t to, const bool full_reset) {
     const spi_flash::chunk_t* chunk = reinterpret_cast<const spi_flash::chunk_t*>(spi_flash::images.base());
     while (chunk->tag) {
         if (chunk->tag == image_tag) {
             m4_start_from_chunk(chunk, to, full_reset);
-            return;
+            return true;
         }
         chunk = chunk->next();
     }
 
-    // Not embedded in the SPI flash → try the SD card (baseband moved off to free flash).
-    if (m4_init_from_sd(image_tag, to, full_reset)) return;
-
-    chDbgPanic("NoImg");
+    // Not embedded in the SPI flash: try the SD card (baseband moved off to free flash).
+    // False tells the caller that the image is neither in the flash nor on the card,
+    // which upstream takes to mean "the one bundled with the external app".
+    return m4_init_from_sd(image_tag, to, full_reset);
 }
 
 void m4_init_prepared(const uint32_t m4_code, const bool full_reset) {

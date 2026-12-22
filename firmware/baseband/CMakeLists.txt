@@ -44,7 +44,22 @@ if(cpp20_supported)
 else()
 	set(USE_CPPOPT "-std=c++17")
 endif()
-set(USE_CPPOPT "${USE_CPPOPT} -fno-rtti -fno-exceptions -Weffc++ -Wuninitialized -Wno-volatile")
+set(USE_CPPOPT "${USE_CPPOPT} -fno-rtti -fno-exceptions -Weffc++ -Wuninitialized")
+
+# C++ standard deprecations that the vendored ChibiOS 2.6 headers use when
+# included from C++: compound assignment to volatile, and the register storage
+# class, which GCC requires to bind a variable to an explicit register
+# (port_lock()/port_unlock() in chcore_v7m.h).
+#
+# Each -Wno-* is passed only when the compiler knows the positive form. GCC
+# accepts an unknown -Wno-* silently, then reports "unrecognized command line
+# option" as soon as any other diagnostic fires.
+foreach(cxx_warning volatile register)
+	check_cxx_compiler_flag("-W${cxx_warning}" cxx_warn_${cxx_warning}_supported)
+	if(cxx_warn_${cxx_warning}_supported)
+		set(USE_CPPOPT "${USE_CPPOPT} -Wno-${cxx_warning}")
+	endif()
+endforeach()
 
 # Enable this if you want the linker to remove unused code and data
 set(USE_LINK_GC yes)
@@ -296,12 +311,17 @@ include_directories(. ${INCDIR})
 set(BASEBAND_IMAGES)
 set(BASEBAND_EXTERNAL_IMAGES)
 
+# An optional third argument supplies a replacement list of shared objects.
 macro(DeclareTargets chunk_tag name)
 	project("baseband_${name}")
 
 	include(${RULESPATH}/rules.cmake)
 	set_source_files_properties(${MODE_CPPSRC} PROPERTIES COMPILE_FLAGS "${MODE_FLAGS}")
-	add_executable(${PROJECT_NAME}.elf $<TARGET_OBJECTS:baseband_shared> ${MODE_CPPSRC} ${HALSRC} ${PLATFORMSRC})
+	set(shared_objects $<TARGET_OBJECTS:baseband_shared>)
+	if(NOT "${ARGN}" STREQUAL "")
+		set(shared_objects "${ARGN}")
+	endif()
+	add_executable(${PROJECT_NAME}.elf ${shared_objects} ${MODE_CPPSRC} ${HALSRC} ${PLATFORMSRC})
 	set_target_properties(${PROJECT_NAME}.elf PROPERTIES LINK_DEPENDS ${LDSCRIPT})
 	add_definitions(${DEFS})
 	target_compile_definitions(${PROJECT_NAME}.elf PUBLIC "-DBASEBAND_${name}")
@@ -310,15 +330,17 @@ macro(DeclareTargets chunk_tag name)
 	target_link_libraries(${PROJECT_NAME}.elf ${LIBS})
 
 	target_link_libraries(${PROJECT_NAME}.elf -Wl,-Map=${PROJECT_NAME}.map)
-	target_link_libraries(${PROJECT_NAME}.elf -Wl,--print-memory-usage)
+	if(VERBOSE_BUILD)
+		target_link_libraries(${PROJECT_NAME}.elf -Wl,--print-memory-usage)
+	endif()
 
 	if(add_to_firmware)
 
 		add_custom_command(
 			OUTPUT ${chunk_tag}.bin ${PROJECT_NAME}.img
 			COMMAND ${CMAKE_OBJCOPY} -O binary ${PROJECT_NAME}.elf ${chunk_tag}.bin
-			COMMAND ${CMAKE_COMMAND} -DBIN=${chunk_tag}.bin -DMAX=32768 -P ${CMAKE_CURRENT_SOURCE_DIR}/check_m4_image_size.cmake
-			COMMAND ${LZ4} -f -9 ${chunk_tag}.bin ${PROJECT_NAME}.lz4
+			COMMAND ${CMAKE_COMMAND} -DBIN=${chunk_tag}.bin -DMAX=${M4_CODE_SIZE} -P ${CMAKE_CURRENT_SOURCE_DIR}/check_m4_image_size.cmake
+			COMMAND ${LZ4} ${LZ4_FLAGS} ${chunk_tag}.bin ${PROJECT_NAME}.lz4
 			COMMAND ${MAKE_IMAGE_CHUNK} ${PROJECT_NAME}.lz4 ${chunk_tag} ${PROJECT_NAME}.img
 			DEPENDS ${PROJECT_NAME}.elf ${MAKE_IMAGE_CHUNK}
 			VERBATIM
@@ -339,8 +361,8 @@ macro(DeclareTargets chunk_tag name)
 		add_custom_command(
 			OUTPUT ${chunk_tag}.bin ${PROJECT_NAME}.img sd_baseband/${chunk_tag}.img
 			COMMAND ${CMAKE_OBJCOPY} -O binary ${PROJECT_NAME}.elf ${chunk_tag}.bin
-			COMMAND ${CMAKE_COMMAND} -DBIN=${chunk_tag}.bin -DMAX=32768 -P ${CMAKE_CURRENT_SOURCE_DIR}/check_m4_image_size.cmake
-			COMMAND ${LZ4} -f -9 ${chunk_tag}.bin ${PROJECT_NAME}.lz4
+			COMMAND ${CMAKE_COMMAND} -DBIN=${chunk_tag}.bin -DMAX=${M4_CODE_SIZE} -P ${CMAKE_CURRENT_SOURCE_DIR}/check_m4_image_size.cmake
+			COMMAND ${LZ4} ${LZ4_FLAGS} ${chunk_tag}.bin ${PROJECT_NAME}.lz4
 			COMMAND ${MAKE_IMAGE_CHUNK} ${PROJECT_NAME}.lz4 ${chunk_tag} ${PROJECT_NAME}.img
 			COMMAND ${CMAKE_COMMAND} -E make_directory sd_baseband
 			COMMAND ${CMAKE_COMMAND} -E copy ${PROJECT_NAME}.img sd_baseband/${chunk_tag}.img
@@ -361,13 +383,6 @@ set(add_to_firmware TRUE)
 set(MODE_FLAGS "-O3")
 
 
-### ADS-B RX
-
-set(MODE_CPPSRC
-	proc_adsbrx.cpp
-)
-DeclareTargets(PADR adsbrx)
-
 
 ### AFSK TX
 set(MODE_CPPSRC
@@ -376,20 +391,13 @@ set(MODE_CPPSRC
 # Moved to the SD card: the SPI flash cannot hold this and the Meshtastic
 # basebands at once. m4_init_from_sd() loads /BASEBAND/<TAG>.img on demand, so
 # copy the matching .img from build/firmware/baseband/ to the card.
-set(add_to_firmware FALSE)
+# Only where the flash is short of room. A HackRF Pro (tier 2) keeps it in the flash.
+if(FLASH_TIER LESS 2)
+	set(add_to_firmware FALSE)
+endif()
 DeclareTargets(PAFT afsktx)
 set(add_to_firmware TRUE)
 
-### APRS RX
-
-set(MODE_CPPSRC
-	proc_aprsrx.cpp
-)
-# Moved off the SPI flash to make room; loaded from /BASEBAND/PAPR.img on the SD card.
-# APRS TX (PAFT afsktx) already lives there, so the pair is consistent.
-set(add_to_firmware FALSE)
-DeclareTargets(PAPR aprsrx)
-set(add_to_firmware TRUE)
 
 
 ### BTLE RX
@@ -405,7 +413,10 @@ set(MODE_CPPSRC
 	proc_ble_tx.cpp
 )
 # Off the SPI flash to make room: loaded from the SD card as /BASEBAND/PBTT.img.
-set(add_to_firmware FALSE)
+# Only where the flash is short of room. A HackRF Pro (tier 2) keeps it in the flash.
+if(FLASH_TIER LESS 2)
+	set(add_to_firmware FALSE)
+endif()
 DeclareTargets(PBTT btletx)
 set(add_to_firmware TRUE)
 
@@ -433,16 +444,6 @@ set(MODE_CPPSRC
 DeclareTargets(PLOT lora_tx)
 set(MODE_FLAGS "-O3")
 
-### AIS
-
-set(MODE_CPPSRC
-	proc_ais.cpp
-)
-# Off the SPI flash to make room: loaded from the SD card as /BASEBAND/PAIS.img.
-set(add_to_firmware FALSE)
-DeclareTargets(PAIS ais)
-set(add_to_firmware TRUE)
-
 ### AM Audio
 
 set(MODE_CPPSRC
@@ -466,7 +467,10 @@ set(MODE_CPPSRC
 # Moved to the SD card: the SPI flash cannot hold this and the Meshtastic
 # basebands at once. m4_init_from_sd() loads /BASEBAND/<TAG>.img on demand, so
 # copy the matching .img from build/firmware/baseband/ to the card.
-set(add_to_firmware FALSE)
+# Only where the flash is short of room. A HackRF Pro (tier 2) keeps it in the flash.
+if(FLASH_TIER LESS 2)
+	set(add_to_firmware FALSE)
+endif()
 DeclareTargets(PSON sonde)
 set(add_to_firmware TRUE)
 
@@ -490,7 +494,10 @@ set(MODE_CPPSRC
 # Moved to the SD card: the SPI flash cannot hold this and the Meshtastic
 # basebands at once. m4_init_from_sd() loads /BASEBAND/<TAG>.img on demand, so
 # copy the matching .img from build/firmware/baseband/ to the card.
-set(add_to_firmware FALSE)
+# Only where the flash is short of room. A HackRF Pro (tier 2) keeps it in the flash.
+if(FLASH_TIER LESS 2)
+	set(add_to_firmware FALSE)
+endif()
 DeclareTargets(PMTX mic_tx)
 set(add_to_firmware TRUE)
 
@@ -523,7 +530,10 @@ set(MODE_CPPSRC
 # Moved to the SD card: the SPI flash cannot hold this and the Meshtastic
 # basebands at once. m4_init_from_sd() loads /BASEBAND/<TAG>.img on demand, so
 # copy the matching .img from build/firmware/baseband/ to the card.
-set(add_to_firmware FALSE)
+# Only where the flash is short of room. A HackRF Pro (tier 2) keeps it in the flash.
+if(FLASH_TIER LESS 2)
+	set(add_to_firmware FALSE)
+endif()
 DeclareTargets(PRDS rds)
 set(add_to_firmware TRUE)
 
@@ -534,18 +544,25 @@ set(MODE_CPPSRC
 # Moved to the SD card: the SPI flash cannot hold this and the Meshtastic
 # basebands at once. m4_init_from_sd() loads /BASEBAND/<TAG>.img on demand, so
 # copy the matching .img from build/firmware/baseband/ to the card.
-set(add_to_firmware FALSE)
+# Only where the flash is short of room. A HackRF Pro (tier 2) keeps it in the flash.
+if(FLASH_TIER LESS 2)
+	set(add_to_firmware FALSE)
+endif()
 DeclareTargets(PREP replay)
 set(add_to_firmware TRUE)
 
 ### Wideband Spectrum
 set(MODE_CPPSRC
 	proc_wideband_spectrum.cpp
+	spec_an_engine.cpp
 )
 # Moved to the SD card: the SPI flash cannot hold this and the Meshtastic
 # basebands at once. m4_init_from_sd() loads /BASEBAND/<TAG>.img on demand, so
 # copy the matching .img from build/firmware/baseband/ to the card.
-set(add_to_firmware FALSE)
+# Only where the flash is short of room. A HackRF Pro (tier 2) keeps it in the flash.
+if(FLASH_TIER LESS 2)
+	set(add_to_firmware FALSE)
+endif()
 DeclareTargets(PSPE wideband_spectrum)
 set(add_to_firmware TRUE)
 
@@ -565,7 +582,10 @@ set(MODE_CPPSRC
 # Moved to the SD card: the SPI flash cannot hold this and the Meshtastic
 # basebands at once. m4_init_from_sd() loads /BASEBAND/<TAG>.img on demand, so
 # copy the matching .img from build/firmware/baseband/ to the card.
-set(add_to_firmware FALSE)
+# Only where the flash is short of room. A HackRF Pro (tier 2) keeps it in the flash.
+if(FLASH_TIER LESS 2)
+	set(add_to_firmware FALSE)
+endif()
 DeclareTargets(PSGD subghzd)
 set(add_to_firmware TRUE)
 
@@ -577,7 +597,10 @@ set(MODE_CPPSRC
 # Moved to the SD card: the SPI flash cannot hold this and the Meshtastic
 # basebands at once. m4_init_from_sd() loads /BASEBAND/<TAG>.img on demand, so
 # copy the matching .img from build/firmware/baseband/ to the card.
-set(add_to_firmware FALSE)
+# Only where the flash is short of room. A HackRF Pro (tier 2) keeps it in the flash.
+if(FLASH_TIER LESS 2)
+	set(add_to_firmware FALSE)
+endif()
 DeclareTargets(PWTH weather)
 set(add_to_firmware TRUE)
 
@@ -594,9 +617,78 @@ set(MODE_CPPSRC
 )
 DeclareTargets(PFUT flash_utility)
 
-### Place external app and disabled images below so they don't get added to the firmware
-set(add_to_firmware FALSE)
+### Place external app and disabled images below so they don't get added to the firmware, but to the corresponding tier!
 set(MODE_FLAGS "-O3")
+
+###### AFTER THIS LINE ALL LISTED BASEBANDS WILL BE EXTERNAL ON TIER 0, but will be internal on T1, T2
+if(FLASH_TIER EQUAL 0)
+	set(add_to_firmware FALSE)
+endif()
+
+### ADS-B RX
+
+set(MODE_CPPSRC
+	proc_adsbrx.cpp
+)
+DeclareTargets(PADR adsbrx)
+
+
+### ADS-B TX - t0 external
+set(MODE_CPPSRC
+	proc_adsbtx.cpp
+)
+DeclareTargets(PADT adsbtx)
+
+### APRS RX - t0 external
+set(MODE_CPPSRC
+	proc_aprsrx.cpp
+)
+DeclareTargets(PAPR aprsrx)
+
+### AIS - t 0 external
+set(MODE_CPPSRC
+	proc_ais.cpp
+)
+DeclareTargets(PAIS ais)
+
+### Binary Timed stream TX
+
+set(MODE_CPPSRC
+       proc_bint_stream_tx.cpp
+)
+DeclareTargets(POSK bintstream)
+
+
+
+###### AFTER THIS LINE ALL LISTED BASEBANDS WILL BE EXTERNAL ON TIER 0, 1, but will be internal on T2
+if(FLASH_TIER EQUAL 1)
+	set(add_to_firmware FALSE)
+endif()
+
+
+
+### AM TV
+set(MODE_CPPSRC
+	proc_am_tv.cpp
+)
+DeclareTargets(PAMT am_tv)
+
+
+### ProtoView
+
+set(MODE_CPPSRC
+	proc_protoview.cpp
+)
+DeclareTargets(PPVW protoview)
+
+
+
+
+###### AFTER THIS LINE ALL LISTED BASEBANDS WILL BE EXTERNAL ON TIER 2, so it'll be external on all tiers
+if(FLASH_TIER GREATER_EQUAL 2)
+	set(add_to_firmware FALSE)
+endif()
+
 
 ### VOR TX
 
@@ -671,12 +763,6 @@ set(MODE_CPPSRC
 )
 DeclareTargets(PJAM jammer)
 
-### AM TV
-
-set(MODE_CPPSRC
-	proc_am_tv.cpp
-)
-DeclareTargets(PAMT am_tv)
 
 ### GPS Simulator
 
@@ -707,12 +793,6 @@ set(MODE_CPPSRC
 DeclareTargets(PABP audio_beep)
 
 
-### ProtoView
-
-set(MODE_CPPSRC
-	proc_protoview.cpp
-)
-DeclareTargets(PPVW protoview)
 
 
 ### SSTV TX
@@ -737,19 +817,6 @@ set(MODE_CPPSRC
 DeclareTargets(PTPM tpms)
 
 
-### ADS-B TX
-
-set(MODE_CPPSRC
-	proc_adsbtx.cpp
-)
-DeclareTargets(PADT adsbtx)
-
-### Binary Timed stream TX
-
-set(MODE_CPPSRC
-       proc_bint_stream_tx.cpp
-)
-DeclareTargets(POSK bintstream)
 
 
 ### Signal generator
@@ -851,6 +918,13 @@ set(MODE_CPPSRC
 )
 DeclareTargets(HUNT signal_hunter)
 
+### RDSRX
+
+set(MODE_CPPSRC
+    proc_rds_rx.cpp
+)
+DeclareTargets(PRRD rds_rx)
+
 
 
 ### Time Sink
@@ -860,6 +934,14 @@ set(MODE_CPPSRC
 )
 DeclareTargets(PTSK time_sink)
 
+### Spectrum Analyzer
+
+set(MODE_CPPSRC
+	proc_spec_an.cpp
+	spec_an_engine.cpp
+)
+DeclareTargets(PSAN spec_an)
+
 
 ### Tetra Rx
 
@@ -867,6 +949,92 @@ set(MODE_CPPSRC
 	proc_tetra.cpp
 )
 DeclareTargets(PTET tetra_rx)
+
+### FT8 RX
+
+set(MODE_CPPSRC
+	proc_ft8_rx.cpp
+	ft8_lib/constants.c
+	ft8_lib/crc.c
+	ft8_lib/decode.c
+	ft8_portapack.c
+	ft8_lib/ldpc.c
+	ft8_lib/message.c
+	ft8_lib/text.c
+)
+# The decoder plus its tables sit close to the 32k external app ceiling, so this image is
+# built for size rather than speed. message.c sets LOG_LEVEL, which makes ft8_lib's
+# debug.h reach for fprintf; defining LOG_PRINTF empty keeps stdio out of the image and
+# leaves the vendored header byte-identical to upstream.
+set(MODE_FLAGS "-Os -DLOG_PRINTF\\(...\\)=")
+DeclareTargets(PFT8 ft8_rx)
+set(MODE_FLAGS "-O3")
+
+### WSPR RX
+
+set(MODE_CPPSRC
+	proc_wspr_rx.cpp
+	wspr_portapack.cpp
+	wspr_lib/wspr_unpack.cpp
+	wspr_lib/wspr_decode.cpp
+)
+set(MODE_FLAGS "-Os")
+
+# This image runs the decimator with -O3 instead of the -Os object in
+# baseband_shared, the mode itself is built for size. The file is added after
+# DeclareTargets() so it does not receive MODE_FLAGS; the option is bound to
+# this target because the source property is also seen by baseband_shared.
+DeclareTargets(PWSR wspr_rx
+	"$<FILTER:$<TARGET_OBJECTS:baseband_shared>,EXCLUDE,/dsp_decimate[.]cpp[.](o|obj)$>")
+set(MODE_FLAGS "-O3")
+
+target_sources(baseband_wspr_rx.elf PRIVATE dsp_decimate.cpp)
+set_property(SOURCE dsp_decimate.cpp APPEND PROPERTY COMPILE_OPTIONS
+	"$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,baseband_wspr_rx.elf>:-O3>")
+target_compile_definitions(baseband_wspr_rx.elf PRIVATE WSPR_RX_EARLY_REPORTS)
+
+# Reserve RAM for the 16 KiB capture DMA buffer and the other startup
+# allocations. FEC runs on its own stack. Only WSPR uses this process stack size.
+target_link_options(baseband_wspr_rx.elf PRIVATE "LINKER:--defsym,__process_stack_size__=0x400")
+
+### Horus RX
+
+set(MODE_CPPSRC
+	proc_horus_rx.cpp
+	horus/horus_demod.cpp
+	horus/horus_frame.cpp
+)
+DeclareTargets(PHRS horus_rx)
+
+### DAB Rx
+#
+# External app image (dab_rx). Keep in step with application/external/external.cmake.
+# The subchannel cap (dab::kMaxCodedBitsPerCif, dab_common.hpp) sizes DabProcessor's
+# largest members.
+
+# -Os -falign-functions=2: fits the code bank while preserving hot-loop inlining on PRALINE;
+# on HackRF One, -fno-inline-small-functions shrinks cold code while hot leaves use always_inline.
+if(BOARD STREQUAL "PRALINE")
+	set(MODE_FLAGS "-Os -falign-functions=2")
+else()
+	set(MODE_FLAGS "-Os -falign-functions=2 -fno-inline-small-functions -fmerge-all-constants")
+endif()
+
+set(MODE_CPPSRC
+	proc_dab.cpp
+	dab_audio_out.cpp
+	${COMMON}/dab/dab_common.cpp
+	${COMMON}/dab/dab_ofdm.cpp
+	${COMMON}/dab/dab_fec.cpp
+	${COMMON}/dab/dab_plus.cpp
+	${COMMON}/dab/dab_aac.cpp
+)
+if(BOARD STREQUAL "PRALINE")
+	list(APPEND MODE_CPPSRC ${COMMON}/dab/dab_sbr.cpp)
+endif()
+DeclareTargets(PDAB dab_rx)
+
+set(MODE_FLAGS "-O3")
 
 ### SD over USB
 
@@ -877,6 +1045,114 @@ set(MODE_INCDIR
 	${HACKRF_PATH}/firmware/hackrf_usb
 	sd_over_usb/
 )
+
+### WMBUS Rx
+
+set(MODE_CPPSRC
+	proc_wmbus.cpp
+)
+DeclareTargets(PWMB wmbus_rx)
+
+### VDL2 Rx
+
+set(MODE_CPPSRC
+	proc_vdl2.cpp
+	vdl2_decoder.cpp
+)
+DeclareTargets(PVDL vdl2_rx)
+
+### Sub-GHz chat Rx
+
+set(MODE_CPPSRC
+	proc_subghz_chat.cpp
+	cc1101_decoder.cpp
+)
+DeclareTargets(PCHT subghz_chat)
+
+### GSM RX
+
+if(NOT BOARD STREQUAL "PRALINE")
+	set(MODE_FLAGS "-Os -falign-functions=2 -fno-inline-small-functions -fmerge-all-constants")
+endif()
+
+set(MODE_CPPSRC
+	proc_gsm_rx.cpp
+	gsm_l1_l2_l3.cpp
+)
+DeclareTargets(PGSM gsm_rx)
+
+### LTE RX
+
+set(MODE_CPPSRC
+	proc_lte_rx.cpp
+	lte_dsp.cpp
+)
+DeclareTargets(PLTE lte_rx)
+
+### Iridium IRA RX
+
+set(MODE_CPPSRC
+	proc_iridium_rx.cpp
+	iridium_dsp.cpp
+)
+DeclareTargets(PIRA iridium_rx)
+
+### 5G NR RX
+
+set(MODE_CPPSRC
+	proc_nr_rx.cpp
+	nr_dsp.cpp
+)
+DeclareTargets(PNR5 nr_rx)
+
+### 3G UMTS RX
+
+set(MODE_CPPSRC
+	proc_umts_rx.cpp
+	umts_dsp.cpp
+)
+DeclareTargets(PUMT umts_rx)
+
+### Wi-Fi 802.11b RX
+
+set(MODE_CPPSRC
+	proc_wifi_rx.cpp
+	wifi_dsp.cpp
+)
+DeclareTargets(PWIF wifi_rx)
+
+### Wi-Fi 802.11b TX
+
+set(MODE_CPPSRC
+	proc_wifi_tx.cpp
+)
+DeclareTargets(PWFT wifi_tx)
+
+### ANT+ RX
+
+set(MODE_CPPSRC
+	proc_antplus_rx.cpp
+	antplus_dsp.cpp
+)
+DeclareTargets(PANT antplus_rx)
+
+### ANT+ TX
+
+set(MODE_CPPSRC
+	proc_antplus_tx.cpp
+)
+DeclareTargets(PANX antplus_tx)
+
+### PAL / NTSC TV TX
+
+set(MODE_FLAGS "-O3 -falign-functions=2 -fmerge-all-constants")
+
+set(MODE_CPPSRC
+	proc_tv_tx.cpp
+)
+DeclareTargets(PTVX tv_tx)
+
+set(MODE_FLAGS "-O3")
 
 set(MODE_CPPSRC
 	sd_over_usb/proc_sd_over_usb.cpp
@@ -945,7 +1221,7 @@ DeclareTargets(PUSB sd_over_usb)
 set_source_files_properties(${HACKRF_FIRMWARE_BIN_IMAGE} PROPERTIES GENERATED TRUE)
 add_custom_command(
 	OUTPUT hackrf.img
-	COMMAND ${LZ4} -f -9 ${HACKRF_FIRMWARE_BIN_IMAGE} hackrf.lz4
+	COMMAND ${LZ4} ${LZ4_FLAGS} ${HACKRF_FIRMWARE_BIN_IMAGE} hackrf.lz4
 	COMMAND ${MAKE_IMAGE_CHUNK} hackrf.lz4 HRF1 hackrf.img
 	DEPENDS ${HACKRF_FIRMWARE_BIN_IMAGE} hackrf_usb_ram.bin ${MAKE_IMAGE_CHUNK}
 	VERBATIM
