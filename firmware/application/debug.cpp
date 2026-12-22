@@ -147,6 +147,8 @@ void draw_line(int32_t y_offset, const char* label, regarm_t value) {
     painter.draw_string({15 + 8 * 8, y_offset}, *Theme::getInstance()->bg_darkest, to_string_hex((uint32_t)value, 8));
 }
 
+volatile uint32_t g_guru_reboot_blinks = 0;
+
 void runtime_error(uint8_t source) {
     const auto& led = (source == CORTEX_M0) ? led_rx : led_tx;
 
@@ -155,10 +157,18 @@ void runtime_error(uint8_t source) {
     // wait for DFU button release if pressed, so we don't immediately jump into stack dump
     while (swizzled_switches() & (1 << (int)Switch::Dfu));
 
+    uint32_t blinks = 0;
     while (true) {
         volatile size_t n = 1000000U;
         while (n--);
         led.toggle();
+
+        // Unattended testing: when the tester has set g_guru_reboot_blinks (over the
+        // serial shell, write_memory), the device restarts by itself after that many
+        // blinks instead of waiting for a hand on RESET. Zero, the default, waits.
+        if (g_guru_reboot_blinks && ++blinks >= g_guru_reboot_blinks) {
+            LPC_RGU->RESET_CTRL[0] = (1 << 0);  // CORE_RST, as the shell's reboot
+        }
 
         // Stack dump will cover entire screen, so wait for DFU button press to attempt it
         if (swizzled_switches() & (1 << (int)Switch::Dfu)) {
