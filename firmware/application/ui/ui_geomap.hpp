@@ -477,6 +477,10 @@ class GeoMapBase : public Widget {
     explicit GeoMapBase(Rect parent_rect);
     // Called once by GeoMap after its embedded arrays have been constructed.
     void bind_storage(BMPFileCache::Slot* tiles, size_t tile_count, GeoMarker* markers, size_t marker_count);
+    // Called before a tile is looked up, for a map whose tile cache is not there until
+    // a tile is wanted (GeoMap). bind_tiles() is how it hands the storage over.
+    virtual void ensure_tiles() {}
+    void bind_tiles(BMPFileCache::Slot* tiles, size_t tile_count) { bmp_cache.bind_storage(tiles, tile_count); }
 
    private:
     void update_zoom();
@@ -561,9 +565,19 @@ class GeoMap : public GeoMapBase {
     static constexpr int NumMarkerListElements = 30;
 
     explicit GeoMap(Rect parent_rect);
+    ~GeoMap();
+
+   protected:
+    void ensure_tiles() override;
 
    private:
-    std::array<BMPFileCache::Slot, TileCacheSlots> tiles_{};
+    // Nine slots, each holding an open BMPFile with its own 512-byte FatFs sector
+    // buffer: about 5.7 kB, which would sit inside every GeoMapView whether or not
+    // there are any OSM tiles to put in it. On a device with 43 kB of heap that is a
+    // lot to spend on a feature the card may not carry, and the Mesh app keeps a block
+    // the size of this view in reserve. Taken from the heap at the first tile request
+    // instead, and given back with the map.
+    BMPFileCache::Slot* tiles_{nullptr};
     std::array<GeoMarker, NumMarkerListElements> markers_{};
 };
 

@@ -28,6 +28,7 @@
 #include "portapack.hpp"
 #include <algorithm>
 #include <cstring>
+#include <new>
 #include <stdio.h>
 #include <string_view>
 using namespace portapack;
@@ -262,7 +263,27 @@ int32_t GeoPos::speed() {
 
 GeoMap::GeoMap(Rect parent_rect)
     : GeoMapBase{parent_rect} {
-    bind_storage(tiles_.data(), tiles_.size(), markers_.data(), markers_.size());
+    bind_storage(nullptr, 0, markers_.data(), markers_.size());
+}
+
+// Not operator new: this firmware's new panics with "Out of Memory" rather than
+// returning null, and a map that cannot have its tiles is meant to show the plain
+// world map, not stop the device.
+void GeoMap::ensure_tiles() {
+    if (tiles_) return;
+    void* const p = chHeapAlloc(0x0, sizeof(BMPFileCache::Slot) * TileCacheSlots);
+    if (!p) return;
+    tiles_ = static_cast<BMPFileCache::Slot*>(p);
+    for (size_t i = 0; i < TileCacheSlots; ++i) new (&tiles_[i]) BMPFileCache::Slot{};
+    bind_tiles(tiles_, TileCacheSlots);
+}
+
+GeoMap::~GeoMap() {
+    if (!tiles_) return;
+    bind_tiles(nullptr, 0);  // the base must not look at slots that are gone
+    for (size_t i = 0; i < TileCacheSlots; ++i) tiles_[i].~Slot();
+    chHeapFree(tiles_);
+    tiles_ = nullptr;
 }
 
 GeoMapBase::GeoMapBase(Rect parent_rect)
@@ -741,6 +762,7 @@ bool GeoMapBase::draw_osm_file(int zoom, int tile_x, int tile_y, int relative_x,
         return true;
     }
 
+    ensure_tiles();
     BMPFile* bmp = bmp_cache.get(zoom, tile_x, tile_y);
     // 1. Define the source and destination areas, starting with the full tile.
     int src_x = 0;
