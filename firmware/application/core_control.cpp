@@ -41,10 +41,12 @@ using namespace portapack;
 
 static bool (*bundled_reloader)() = nullptr;
 static bool bundled_intact = false;
+static spi_flash::image_tag_t bundled_tag = spi_flash::image_tag_none;
 
-void m4_set_bundled_reloader(bool (*reload)()) {
+void m4_set_bundled_reloader(bool (*reload)(), const spi_flash::image_tag_t tag) {
     bundled_reloader = reload;
     bundled_intact = reload != nullptr;
+    bundled_tag = reload ? tag : spi_flash::image_tag_none;
 }
 
 void m4_restore_bundled() {
@@ -217,6 +219,12 @@ bool m4_init(const spi_flash::image_tag_t image_tag, const memory::region_t to, 
         }
         chunk = chunk->next();
     }
+
+    // The image an external app brought along is already in the M4's code area: say
+    // "not here" and the caller starts that copy. Looking on the card first would read
+    // the same image again, compressed, into one heap block of 10 to 30 kB, which a
+    // menu with many tiles underneath cannot spare.
+    if (bundled_intact && bundled_tag == image_tag) return false;
 
     // Not embedded in the SPI flash: try the SD card (baseband moved off to free flash).
     // False tells the caller that the image is neither in the flash nor on the card,

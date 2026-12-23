@@ -389,7 +389,7 @@ bool reload_bundled_baseband() {
     if (application_information.m4_app_offset != 0) {
         bundled_app_name = std::string{app_name};
         bundled_offset = application_information.m4_app_offset;
-        m4_set_bundled_reloader(reload_bundled_baseband);
+        m4_set_bundled_reloader(reload_bundled_baseband, application_information.m4_app_tag);
     } else {
         m4_set_bundled_reloader(nullptr);
         bundled_app_name = std::string{};
