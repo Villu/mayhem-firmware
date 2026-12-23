@@ -57,6 +57,12 @@ void aes_ccm_encrypt(const uint8_t key[32], const uint8_t* nonce, size_t nonce_l
 // Decrypt: writes len plaintext bytes to out; returns true if the tag verifies.
 bool aes_ccm_decrypt(const uint8_t key[32], const uint8_t* nonce, size_t nonce_len, const uint8_t* in, size_t len, const uint8_t tag[8], uint8_t* out);
 
+// The working memory of X25519 and Ed25519 (1.6 kB), from the heap. Everything above
+// that multiplies a point needs it: take it before the first call and give it back when
+// done. The Mesh app holds it for as long as it is open.
+void ram_take();
+void ram_give();
+
 }  // namespace pki
 }  // namespace meshtastic
 

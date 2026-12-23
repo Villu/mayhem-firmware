@@ -234,6 +234,11 @@ class NodeList {
     size_t count_{0};
 };
 
+// The buffers the hashing and the direct messages work in (0.5 kB), from the heap:
+// take them before anything here is called, give them back when done.
+void ram_take();
+void ram_give();
+
 // Building blocks, public so the host test can reach them.
 void aes128_encrypt_block(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]);
 void aes128_decrypt_block(const uint8_t key[16], const uint8_t in[16], uint8_t out[16]);

@@ -178,10 +178,26 @@ void aes128_decrypt_block(const uint8_t key[16], const uint8_t in[16], uint8_t o
 // end in one buffer. It is static rather than on the stack (the receive path that calls
 // this already runs deep on the M0's 4 KB process stack) and shared by everything below
 // that hashes: M0 RAM is scarce and none of it runs at the same time.
-static uint8_t g_hash_buf[64 + MAX_PACKET];
+//
+// Both buffers come from the heap while the Mesh app is open (ram_take / ram_give), so
+// the half kilobyte is the other apps' the rest of the time.
+struct Work {
+    uint8_t hash_buf[64 + MAX_PACKET];
+    uint8_t plain[MAX_PAYLOAD + 16];  // the plain text of one peer packet, sealed or opened
+};
+static Work* g_work = nullptr;
+
+void ram_take() {
+    if (!g_work) g_work = new Work();
+}
+
+void ram_give() {
+    delete g_work;
+    g_work = nullptr;
+}
 
 void hmac_sha256(const uint8_t key[32], const uint8_t* msg, size_t len, uint8_t out[32]) {
-    uint8_t* const buf = g_hash_buf;
+    uint8_t* const buf = g_work->hash_buf;
     if (len > MAX_PACKET) len = MAX_PACKET;
     for (int i = 0; i < 64; i++) buf[i] = static_cast<uint8_t>((i < 32 ? key[i] : 0) ^ 0x36);
     memcpy(buf + 64, msg, len);
@@ -295,7 +311,7 @@ bool parse(const uint8_t* pkt, size_t len, Header& out) {
 uint32_t payload_signature(const Header& h) {
     // Mesh::calculatePacketHash: SHA-256 over the type, then the payload (a TRACE also
     // folds in its path length, which no group chat cares about).
-    uint8_t* const buf = g_hash_buf;
+    uint8_t* const buf = g_work->hash_buf;
     const size_t n = h.payload_len < MAX_PACKET ? h.payload_len : MAX_PACKET;
     buf[0] = h.type;
     memcpy(buf + 1, h.payload, n);
@@ -489,9 +505,6 @@ bool NodeList::mark_dm(uint32_t k4) {
 
 namespace {
 
-// The plain text of one peer packet, sealed or opened. Static, like g_hash_buf: M0 stack.
-uint8_t g_plain[MAX_PAYLOAD + 16];
-
 // Utils::encryptThenMAC: AES-128-ECB of the zero-padded data, then a 2-byte HMAC-SHA256
 // (key = the whole 32-byte secret) of the cipher text in front of it. out = MAC + cipher.
 size_t seal(const uint8_t secret[32], const uint8_t* plain, size_t len, uint8_t* out) {
@@ -507,7 +520,7 @@ size_t seal(const uint8_t secret[32], const uint8_t* plain, size_t len, uint8_t*
     return 2 + padded;
 }
 
-// Utils::MACThenDecrypt into g_plain. Returns the plain length (padding included), 0 = bad.
+// Utils::MACThenDecrypt into the plain buffer. Returns the plain length (padding included), 0 = bad.
 size_t open_sealed(const uint8_t secret[32], const uint8_t* in, size_t len) {
     if (len < 2 + 16 || ((len - 2) & 15) || len - 2 > MAX_PAYLOAD) return 0;
     const uint8_t* const ct = in + 2;
@@ -515,7 +528,7 @@ size_t open_sealed(const uint8_t secret[32], const uint8_t* in, size_t len) {
     uint8_t mac[32];
     hmac_sha256(secret, ct, n, mac);
     if (mac[0] != in[0] || mac[1] != in[1]) return 0;
-    for (size_t b = 0; b < n; b += 16) aes128_decrypt_block(secret, ct + b, g_plain + b);
+    for (size_t b = 0; b < n; b += 16) aes128_decrypt_block(secret, ct + b, g_work->plain + b);
     return n;
 }
 
@@ -540,7 +553,7 @@ size_t build_advert(const uint8_t prv[64], const uint8_t pub[32], uint32_t times
     app[0] = static_cast<uint8_t>((node_type & 0x0F) | (nl ? 0x80 : 0));  // ADV_NAME_MASK
     if (nl) memcpy(app + 1, name, nl);
     // Signed: key, timestamp, app data - laid end to end in the scratch buffer.
-    uint8_t* const msg = g_plain;
+    uint8_t* const msg = g_work->plain;
     memcpy(msg, pub, 32);
     put_le32(msg + 32, timestamp);
     memcpy(msg + 36, app, 1 + nl);
@@ -553,8 +566,8 @@ bool shared_secret(const uint8_t prv[64], const uint8_t their_pub[32], uint8_t s
 }
 
 uint32_t text_ack(const uint8_t* plain, size_t len, const uint8_t sender_pub[32]) {
-    uint8_t* const buf = g_hash_buf;
-    if (len > sizeof(g_hash_buf) - 32) len = sizeof(g_hash_buf) - 32;
+    uint8_t* const buf = g_work->hash_buf;
+    if (len > sizeof(g_work->hash_buf) - 32) len = sizeof(g_work->hash_buf) - 32;
     memmove(buf, plain, len);
     memcpy(buf + len, sender_pub, 32);
     uint8_t d[32];
@@ -564,7 +577,7 @@ uint32_t text_ack(const uint8_t* plain, size_t len, const uint8_t sender_pub[32]
 
 size_t build_direct_text(const uint8_t secret[32], const uint8_t their_pub[32], const uint8_t our_pub[32], uint32_t timestamp, uint8_t attempt, const char* text, size_t text_len, uint8_t* out, size_t cap, uint32_t& expected_ack) {
     if (text_len > MAX_DIRECT_TEXT) return 0;
-    uint8_t* const plain = g_plain;
+    uint8_t* const plain = g_work->plain;
     put_le32(plain, timestamp);
     plain[4] = attempt & 3;  // TXT_TYPE_PLAIN << 2 | attempt
     memcpy(plain + 5, text, text_len);
@@ -584,14 +597,14 @@ bool open_direct_text(const uint8_t secret[32], const uint8_t sender_pub[32], co
     const size_t n = open_sealed(secret, h.payload + 2, h.payload_len - 2);
     if (n < 5) return false;
     out = DirectText{};
-    uint8_t* const p = g_plain;
+    uint8_t* const p = g_work->plain;
     out.timestamp = le32(p);
     out.txt_type = p[4] >> 2;
     out.attempt = p[4] & 3;
     size_t len = 0;
     while (5 + len < n && p[5 + len]) len++;  // text ends at the first zero (strlen)
     out.ack = text_ack(p, 5 + len, sender_pub);
-    p[5 + len] = 0;  // n <= MAX_PAYLOAD, and g_plain has room behind it
+    p[5 + len] = 0;  // n <= MAX_PAYLOAD, and the plain buffer has room behind it
     out.text = reinterpret_cast<const char*>(p + 5);
     out.text_len = len;
     return true;
@@ -601,7 +614,7 @@ size_t build_path_ack(const uint8_t secret[32], uint8_t their_hash, uint8_t our_
     const size_t path_bytes = static_cast<size_t>(came_in.hops) * came_in.hash_size;
     // A path too long to return (MeshCore's MAX_PATH_SIZE is 64) gets a plain ACK instead.
     if (1 + path_bytes + 1 + 4 > 64) return 0;
-    uint8_t* const plain = g_plain;
+    uint8_t* const plain = g_work->plain;
     size_t n = 0;
     plain[n++] = static_cast<uint8_t>(((came_in.hash_size - 1) << 6) | came_in.hops);
     memcpy(plain + n, came_in.path, path_bytes);
@@ -636,7 +649,7 @@ bool open_path_ack(const uint8_t secret[32], const Header& h, uint32_t& ack) {
     if (h.type != TYPE_PATH || h.payload_len < 2 + 2 + 16) return false;
     const size_t n = open_sealed(secret, h.payload + 2, h.payload_len - 2);
     if (!n) return false;
-    const uint8_t* const p = g_plain;
+    const uint8_t* const p = g_work->plain;
     const uint8_t pl = p[0];
     if ((pl >> 6) == 3) return false;
     size_t k = 1 + static_cast<size_t>(pl & 0x3F) * ((pl >> 6) + 1);

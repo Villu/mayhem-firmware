@@ -111,6 +111,18 @@ void sha256(const uint8_t* msg, size_t len, uint8_t out[32]) {
 namespace {
 
 typedef int64_t gf[16];
+
+// The temporaries of the field arithmetic. Not automatic (see the note above x25519
+// about the M0 stack), and no longer static either: they are needed only while the
+// Mesh app is open, so ram_take() gets them from the heap and ram_give() hands them
+// back. As statics they were 1.6 kB of the M0's RAM that no other app could use.
+struct Temps {
+    gf pack_m;
+    gf pack_t;
+    int64_t mul_t[31];
+    gf inv_c;
+};
+Temps* g_temps = nullptr;
 const gf gf_121665 = {0xDB41, 1};
 
 void car25519(gf o) {
@@ -132,8 +144,9 @@ void sel25519(gf p, gf q, int b) {
 }
 
 void pack25519(uint8_t* o, const gf n) {
-    // Static, not automatic: see the note above x25519 about the M0 stack.
-    static gf m, t;
+    // Not automatic: see the note above x25519 about the M0 stack.
+    gf& m = g_temps->pack_m;
+    gf& t = g_temps->pack_t;
     for (int i = 0; i < 16; i++) t[i] = n[i];
     car25519(t);
     car25519(t);
@@ -168,8 +181,8 @@ void Z(gf o, const gf a, const gf b) {
 }
 
 void M(gf o, const gf a, const gf b) {
-    // Static, not automatic: see the note above x25519 about the M0 stack.
-    static int64_t t[31];
+    // Not automatic: see the note above x25519 about the M0 stack.
+    int64_t* const t = g_temps->mul_t;
     for (int i = 0; i < 31; i++) t[i] = 0;
     for (int i = 0; i < 16; i++)
         for (int j = 0; j < 16; j++) t[i + j] += a[i] * b[j];
@@ -184,8 +197,8 @@ void S(gf o, const gf a) {
 }
 
 void inv25519(gf o, const gf i) {
-    // Static, not automatic: see the note above x25519 about the M0 stack.
-    static gf c;
+    // Not automatic: see the note above x25519 about the M0 stack.
+    int64_t* const c = g_temps->inv_c;
     for (int a = 0; a < 16; a++) c[a] = i[a];
     for (int a = 253; a >= 0; a--) {
         S(c, c);
@@ -214,16 +227,17 @@ union Scratch {
     } h;
 };
 static_assert(sizeof(Sha512) <= 2 * 16 * sizeof(int64_t), "SHA-512 state must fit two field slots");
-Scratch g_scratch;
-int64_t* const g_pool = g_scratch.gf;
-int64_t* const x = g_pool;
-int64_t* const a = g_pool + 16;
-int64_t* const b = g_pool + 32;
-int64_t* const c = g_pool + 48;
-int64_t* const d = g_pool + 64;
-int64_t* const e = g_pool + 80;
-int64_t* const f = g_pool + 96;
-int64_t* const g = g_pool + 112;
+// Taken with the temporaries, and the slots pointed into it, by ram_take().
+Scratch* g_scratch = nullptr;
+int64_t* g_pool = nullptr;
+int64_t* x = nullptr;
+int64_t* a = nullptr;
+int64_t* b = nullptr;
+int64_t* c = nullptr;
+int64_t* d = nullptr;
+int64_t* e = nullptr;
+int64_t* f = nullptr;
+int64_t* g = nullptr;
 
 // Montgomery ladder over scalar bits 254..0 (no clamping here): leaves (a:c) = k*P and
 // (b:d) = (k+1)*P, with P's u-coordinate in x.
@@ -492,9 +506,11 @@ void reduce64(uint8_t r[32], const uint8_t h[64]) {
     modL(r, v);
 }
 
-// Static, not on the stack (the callers run deep on the M0's process stack), and in the
-// scratch pool rather than beside it: see Scratch.
-Sha512& g_sha512 = g_scratch.h.sha;
+// Not on the stack (the callers run deep on the M0's process stack), and in the scratch
+// pool rather than beside it: see Scratch.
+inline Sha512& sha512_state() {
+    return g_scratch->h.sha;
+}
 
 }  // namespace
 
@@ -508,17 +524,17 @@ void ed25519_public(uint8_t pub[32], const uint8_t prv[64]) {
 
 void ed25519_sign(uint8_t sig[64], const uint8_t* msg, size_t len, const uint8_t pub[32], const uint8_t prv[64]) {
     uint8_t hash[64], r[32], k[32];
-    g_sha512.init();
-    g_sha512.update(prv + 32, 32);
-    g_sha512.update(msg, len);
-    g_sha512.final(hash);
+    sha512_state().init();
+    sha512_state().update(prv + 32, 32);
+    sha512_state().update(msg, len);
+    sha512_state().final(hash);
     reduce64(r, hash);
     scalarbase(sig, r);  // R
-    g_sha512.init();
-    g_sha512.update(sig, 32);
-    g_sha512.update(pub, 32);
-    g_sha512.update(msg, len);
-    g_sha512.final(hash);
+    sha512_state().init();
+    sha512_state().update(sig, 32);
+    sha512_state().update(pub, 32);
+    sha512_state().update(msg, len);
+    sha512_state().final(hash);
     reduce64(k, hash);
     // S = r + k * a mod L, a = the clamped scalar.
     uint8_t s[32];
@@ -733,6 +749,29 @@ bool aes_ccm_decrypt(const uint8_t key[32], const uint8_t* nonce, size_t nonce_l
     uint8_t diff = 0;
     for (int i = 0; i < 8; i++) diff |= (want[i] ^ tag[i]);
     return diff == 0;
+}
+
+void ram_take() {
+    if (g_temps) return;
+    g_temps = new Temps();
+    g_scratch = new Scratch();
+    g_pool = g_scratch->gf;
+    x = g_pool;
+    a = g_pool + 16;
+    b = g_pool + 32;
+    c = g_pool + 48;
+    d = g_pool + 64;
+    e = g_pool + 80;
+    f = g_pool + 96;
+    g = g_pool + 112;
+}
+
+void ram_give() {
+    delete g_temps;
+    delete g_scratch;
+    g_temps = nullptr;
+    g_scratch = nullptr;
+    g_pool = x = a = b = c = d = e = f = g = nullptr;
 }
 
 }  // namespace pki

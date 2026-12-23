@@ -52,6 +52,8 @@ static bool check(bool ok, const char* what) {
 
 int main() {
     bool ok = true;
+    meshtastic::pki::ram_take();  // the working memory the Mesh app holds while open
+    meshcore::ram_take();
 
     {  // FIPS-197 appendix C.1
         const auto key = unhex("000102030405060708090a0b0c0d0e0f");

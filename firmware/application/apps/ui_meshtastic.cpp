@@ -40,7 +40,10 @@ namespace {
 // 4 KB process stack. The buffer is only ever live between building a packet and
 // handing it to queue_tx (which copies it), and the UI runs on one thread, so a single
 // buffer serves them all.
-uint8_t pkt_scratch[meshtastic::PKT_MAX_SIZE];
+//
+// It is MeshtasticView::Work::pkt, there for as long as the app is open.
+uint8_t* pkt_scratch = nullptr;
+constexpr size_t PKT_SCRATCH_SIZE = meshtastic::PKT_MAX_SIZE;
 
 // The alert bell as it travels. Clients key on the ASCII character; the phone app
 // writes the emoji beside it so the message reads as something as well as ringing.
@@ -1941,7 +1944,7 @@ void MeshtasticChatView::send_text(const std::string& text, uint32_t dest) {
             node_db_.mark_dm(dest);  // keep the thread in the list
             router_.request_key_from(dest);
         }
-        len = router_.build_text_tx(buf, sizeof(pkt_scratch), text.c_str(), text.size(),
+        len = router_.build_text_tx(buf, PKT_SCRATCH_SIZE, text.c_str(), text.size(),
                                     dest, unicast);
         if (!len) return;
         // packet_id lives at bytes 8-11 of the header we just built.
@@ -6374,7 +6377,7 @@ MeshtasticView::MeshtasticView(NavigationView& nav)
     // a public key travels, and so the thing that makes an encrypted DM possible.
     nodes_view_.set_on_exchange([this]() {
         uint8_t* const buf = pkt_scratch;
-        const size_t len = router_.build_nodeinfo_tx(buf, sizeof(pkt_scratch),
+        const size_t len = router_.build_nodeinfo_tx(buf, PKT_SCRATCH_SIZE,
                                                      cfg_.node_long_name,
                                                      cfg_.node_short_name, true);
         // Name the channel it went out on. A NodeInfo is a broadcast, and a broadcast
@@ -6390,8 +6393,8 @@ MeshtasticView::MeshtasticView(NavigationView& nav)
     nodes_view_.set_on_request_stats([this](uint32_t id, uint8_t what) {
         uint8_t* const buf = pkt_scratch;
         const bool trace = (what == REQ_TRACE);
-        size_t len = trace ? router_.build_traceroute_request_tx(buf, sizeof(pkt_scratch), id)
-                           : router_.build_stats_request_tx(buf, sizeof(pkt_scratch), id,
+        size_t len = trace ? router_.build_traceroute_request_tx(buf, PKT_SCRATCH_SIZE, id)
+                           : router_.build_stats_request_tx(buf, PKT_SCRATCH_SIZE, id,
                                                             what == REQ_STATS);
         if (len > 0 && queue_tx(buf, len, true))
             chat_view_.write_console(std::string("* ") +
@@ -6507,6 +6510,18 @@ MeshtasticView::MeshtasticView(NavigationView& nav)
     // OWN_BCAST_GAP has passed, so it actually leaves ~20 s in. Seed relative to the period.
     const uint32_t telp0 = cfg_.telemetry.tel_min * 3600u;
     telemetry_timer_ = (telp0 > 480) ? telp0 - 480 : 0;
+}
+
+MeshtasticView::Work::Work() {
+    meshtastic::pki::ram_take();
+    meshcore::ram_take();
+    pkt_scratch = pkt;
+}
+
+MeshtasticView::Work::~Work() {
+    pkt_scratch = nullptr;
+    meshcore::ram_give();
+    meshtastic::pki::ram_give();
 }
 
 MeshtasticView::~MeshtasticView() {
@@ -6761,7 +6776,7 @@ uint32_t MeshtasticView::send_meshcore_text(const std::string& text, uint8_t cha
     while (n && n < text.size() && (static_cast<uint8_t>(text[n]) & 0xC0) == 0x80) n--;
     uint8_t* const buf = pkt_scratch;
     const size_t len = meshcore::build_group_text(second ? mc_second_ : mc_public_, now_unix(), sender.c_str(),
-                                                  text.data(), n, buf, sizeof(pkt_scratch));
+                                                  text.data(), n, buf, PKT_SCRATCH_SIZE);
     // The signature is the chat line's tag: a repeater sending the message on is the sign
     // that it reached the mesh (see on_meshcore_packet).
     const uint32_t tag = mc_queue(buf, len);
@@ -6800,8 +6815,8 @@ void MeshtasticView::on_meshcore_packet(const LoRaPacketMessage* msg) {
 }
 
 void MeshtasticView::on_meshcore_group_text(const meshcore::Header& h, const LoRaPacketMessage* msg) {
-    // Static: two hundred bytes this deep in the receive path is stack the M0 lacks.
-    static meshcore::GroupText g;
+    // Not a local: two hundred bytes this deep in the receive path is stack the M0 lacks.
+    meshcore::GroupText& g = work_.group;
     // Public first, then the second channel: the hash byte picks the candidate and the
     // MAC decides, so a channel that merely shares the hash is not mistaken.
     uint8_t ch = 0;
@@ -6820,7 +6835,7 @@ void MeshtasticView::on_meshcore_group_text(const meshcore::Header& h, const LoR
 }
 
 void MeshtasticView::on_meshcore_advert(const meshcore::Header& h, const LoRaPacketMessage* msg) {
-    static meshcore::AdvertInfo a;  // static: stack, as above
+    meshcore::AdvertInfo& a = work_.advert;  // not a local: stack, as above
     // Keys starting 00 or FF are reserved in MeshCore; no real node has one.
     if (!meshcore::read_advert(h, a) || !meshcore::usable_public_key(a.pub)) return;
     if (mc_have_id_ && !memcmp(a.pub, mc_pub_, 32)) return;  // our own, flooded back
@@ -6913,7 +6928,7 @@ void MeshtasticView::mc_send_advert(bool before_dm) {
     const std::string name = cfg_.mc.name.empty() ? std::string(cfg_.node_long_name) : cfg_.mc.name;
     uint8_t* const buf = pkt_scratch;
     const size_t len = meshcore::build_advert(mc_prv_, mc_pub_, now_unix(), meshcore::NODE_CHAT,
-                                              name.empty() ? "PortaPack" : name.c_str(), buf, sizeof(pkt_scratch));
+                                              name.empty() ? "PortaPack" : name.c_str(), buf, PKT_SCRATCH_SIZE);
     if (!mc_queue(buf, len)) {
         chat_view_.write_console("* MeshCore advert not sent\n");
         return;
@@ -7000,7 +7015,7 @@ uint32_t MeshtasticView::send_meshcore_dm(const std::string& text) {
     uint32_t ack = 0;
     uint8_t* const buf = pkt_scratch;
     const size_t len = meshcore::build_direct_text(secret, e->pub, mc_pub_, ts, 0, text.data(), n, buf,
-                                                   sizeof(pkt_scratch), ack);
+                                                   PKT_SCRATCH_SIZE, ack);
     if (!mc_queue(buf, len)) return 0;
     if (n < text.size()) chat_view_.write_console("* MeshCore: message cut to fit\n");
     if (mc_list().mark_dm(mc_dm_peer_)) mc_nodes_dirty_ = true;
@@ -7068,7 +7083,7 @@ void MeshtasticView::mc_retry_tick() {
     uint8_t* const buf = pkt_scratch;
     const size_t len = meshcore::build_direct_text(secret, e->pub, mc_pub_, mc_retry_ts_, mc_retry_attempt_ & 3,
                                                    mc_retry_text_.data(), mc_retry_text_.size(), buf,
-                                                   sizeof(pkt_scratch), ack);
+                                                   PKT_SCRATCH_SIZE, ack);
     if (mc_queue(buf, len)) mc_expect_ack(ack, mc_retry_tag_);
     mc_retry_at_ = uptime_ticks_ + cfg_.chat.tx_retry_s * 60u;
     chat_view_.set_retry_tag(mc_retry_tag_);
@@ -7123,9 +7138,9 @@ void MeshtasticView::on_meshcore_peer(const meshcore::Header& h, const LoRaPacke
     if (cfg_.send_read_receipts && cfg_.radio_mode != 2) {
         uint8_t* const buf = pkt_scratch;
         const bool flooded = (h.route == meshcore::ROUTE_FLOOD || h.route == meshcore::ROUTE_TRANSPORT_FLOOD);
-        size_t len = flooded ? meshcore::build_path_ack(secret, from->pub[0], mc_pub_[0], h, dt.ack, buf, sizeof(pkt_scratch))
+        size_t len = flooded ? meshcore::build_path_ack(secret, from->pub[0], mc_pub_[0], h, dt.ack, buf, PKT_SCRATCH_SIZE)
                              : 0;
-        if (!len) len = meshcore::build_ack(dt.ack, buf, sizeof(pkt_scratch));
+        if (!len) len = meshcore::build_ack(dt.ack, buf, PKT_SCRATCH_SIZE);
         mc_queue(buf, len);
     }
     if (mc_list().mark_dm(k4)) mc_nodes_dirty_ = true;
@@ -7163,7 +7178,7 @@ void MeshtasticView::load_mc_nodes() {
     const auto rd = f->read(&buf[0], size);
     if (!rd) return;
     buf.resize(*rd);
-    static meshcore::AdvertInfo a;
+    meshcore::AdvertInfo& a = work_.stored;
     size_t pos = 0;
     while (pos < buf.size()) {
         size_t eol = buf.find('\n', pos);
@@ -7527,7 +7542,7 @@ void MeshtasticView::on_lora_packet(const LoRaPacketMessage* msg) {
         router_.note_tx_dropped();  // a relay the radio was too busy to carry
     if (should_rebroadcast && role_relays && !tx_pending_) {
         uint8_t* const relay_buf = pkt_scratch;
-        const size_t n = std::min<size_t>(msg->length, sizeof(pkt_scratch));
+        const size_t n = std::min<size_t>(msg->length, PKT_SCRATCH_SIZE);
         memcpy(relay_buf, msg->data, n);
         router_.make_relay(relay_buf);
         if (queue_tx(relay_buf, n)) {
@@ -7665,7 +7680,7 @@ void MeshtasticView::on_timer() {
             fixed.timestamp = now_unix();
             fixed.valid = true;
             uint8_t* const buf = pkt_scratch;
-            size_t len = router_.build_position_tx(buf, sizeof(pkt_scratch), fixed);
+            size_t len = router_.build_position_tx(buf, PKT_SCRATCH_SIZE, fixed);
             if (len > 0 && queue_tx(buf, len)) announce_position();
         }
     }
@@ -7691,7 +7706,7 @@ void MeshtasticView::on_timer() {
     if (!sf_replay_.empty() && !tx_pending_ && !is_transmitting_) {
         const std::string& line = sf_replay_.front();
         uint8_t* const buf = pkt_scratch;
-        size_t len = router_.build_text_tx(buf, sizeof(pkt_scratch), line.c_str(), line.size(),
+        size_t len = router_.build_text_tx(buf, PKT_SCRATCH_SIZE, line.c_str(), line.size(),
                                            sf_replay_dest_, false);
         if (len > 0 && queue_tx(buf, len))
             if (cfg_.chat.sf_notify) chat_view_.write_console("* SF: sent to " +
@@ -7831,7 +7846,7 @@ void MeshtasticView::on_timer() {
         const uint32_t req_id = trace_req_id_;
         trace_dest_ = 0;
         trace_req_id_ = 0;
-        const size_t len = router_.build_traceroute_tx(pkt_scratch, sizeof(pkt_scratch),
+        const size_t len = router_.build_traceroute_tx(pkt_scratch, PKT_SCRATCH_SIZE,
                                                        asker, req_id,
                                                        trace_buf_, trace_len_,
                                                        trace_snr_, trace_hops_, trace_ch_);
@@ -7861,7 +7876,7 @@ void MeshtasticView::on_timer() {
         metrics_req_id_ = 0;
         const bool want_stats = metrics_stats_;
         metrics_stats_ = false;
-        static TelemetryData reply;  // ~1 KB: never on the stack, see broadcast_telemetry
+        TelemetryData& reply = work_.reply;  // ~1 KB: never on the stack, see broadcast_telemetry
         if (want_stats) {
             // LocalStats: the router's own counters, not a sensor reading anywhere.
             // Fields are set one by one rather than by assigning a fresh TelemetryData:
@@ -7893,7 +7908,7 @@ void MeshtasticView::on_timer() {
         }
         reply.timestamp = now_unix();
         uint8_t* const buf = pkt_scratch;
-        const size_t len = router_.build_telemetry_tx(buf, sizeof(pkt_scratch), reply,
+        const size_t len = router_.build_telemetry_tx(buf, PKT_SCRATCH_SIZE, reply,
                                                       want_stats ? TelemetryData::LOCAL_STATS
                                                                  : TelemetryData::DEVICE,
                                                       nullptr, 0, asker, req_id);
@@ -7908,7 +7923,7 @@ void MeshtasticView::on_timer() {
         // would discard a direct request just as it discards the message. A broadcast
         // NodeInfo carrying want_response is what a stock node sends to ask the mesh to
         // introduce itself, and it is answered by everyone in earshot.
-        const size_t len = router_.build_nodeinfo_tx(buf, sizeof(pkt_scratch), cfg_.node_long_name,
+        const size_t len = router_.build_nodeinfo_tx(buf, PKT_SCRATCH_SIZE, cfg_.node_long_name,
                                                      cfg_.node_short_name, true);
         keyreq_dest_ = 0;
         if (len > 0 && queue_tx(buf, len))
@@ -7925,7 +7940,7 @@ void MeshtasticView::on_timer() {
     }
     if (ack_dest_ && !tx_pending_) {
         uint8_t* const buf = pkt_scratch;
-        const size_t len = router_.build_ack_tx(buf, sizeof(pkt_scratch), ack_dest_,
+        const size_t len = router_.build_ack_tx(buf, PKT_SCRATCH_SIZE, ack_dest_,
                                                 ack_request_id_, ack_channel_);
         ack_dest_ = 0;
         if (len > 0) queue_tx(buf, len);
@@ -7936,7 +7951,7 @@ void MeshtasticView::on_timer() {
         // Sent exactly like a message typed in the chat, receipt request included: the
         // same packet without it was the one shape a stock node refused to decode, and
         // the acknowledgement doubles as proof the echo arrived.
-        const size_t len = router_.build_text_tx(buf, sizeof(pkt_scratch), echo_text_.c_str(),
+        const size_t len = router_.build_text_tx(buf, PKT_SCRATCH_SIZE, echo_text_.c_str(),
                                                  echo_text_.size(), echo_dest_, true);
         const uint32_t dest = echo_dest_;
         router_.request_key_from(dest);
@@ -8114,7 +8129,7 @@ std::string MeshtasticView::random_channel_key() {
 
 void MeshtasticView::broadcast_nodeinfo() {
     uint8_t* const buf = pkt_scratch;
-    size_t len = router_.build_nodeinfo_tx(buf, sizeof(pkt_scratch),
+    size_t len = router_.build_nodeinfo_tx(buf, PKT_SCRATCH_SIZE,
                                            cfg_.node_long_name, cfg_.node_short_name);
     if (len == 0) return;
     // Announce it in the chat only if the packet was really accepted for transmission -
@@ -8140,7 +8155,7 @@ void MeshtasticView::send_bell(uint8_t channel, uint32_t node) {
     static const std::string bell = std::string(BELL_EMOJI) + BELL_WORDS + BELL_CHAR;
     uint8_t* const buf = pkt_scratch;
     const uint32_t dest = to_node ? node : BROADCAST_ADDR;
-    const size_t len = router_.build_text_tx(buf, sizeof(pkt_scratch), bell.c_str(),
+    const size_t len = router_.build_text_tx(buf, PKT_SCRATCH_SIZE, bell.c_str(),
                                              bell.size(), dest, to_node);
     if (len > 0 && queue_tx(buf, len, true))
         chat_view_.write_console(std::string("* bell sent to ") +
@@ -8175,7 +8190,7 @@ void MeshtasticView::broadcast_position() {
     // which reads as "undated" rather than as 1980.
     gps_position_.timestamp = now_unix();
     uint8_t* const buf = pkt_scratch;
-    size_t len = router_.build_position_tx(buf, sizeof(pkt_scratch), gps_position_);
+    size_t len = router_.build_position_tx(buf, PKT_SCRATCH_SIZE, gps_position_);
     if (len > 0 && queue_tx(buf, len)) announce_position();
 }
 
@@ -8185,7 +8200,7 @@ void MeshtasticView::broadcast_neighborinfo() {
     // default either. It is a heavy packet and the shared channel is busy enough.
     if (cfg_.active_channel == 0 && cfg_.freq_slot == 0) return;
     uint8_t* const buf = pkt_scratch;
-    const size_t len = router_.build_neighborinfo_tx(buf, sizeof(pkt_scratch),
+    const size_t len = router_.build_neighborinfo_tx(buf, PKT_SCRATCH_SIZE,
                                                      cfg_.nbr_min * 60u);
     if (len > 0 && queue_tx(buf, len))
         chat_view_.write_console("* neighbors sent\n");
@@ -8309,13 +8324,13 @@ void MeshtasticView::broadcast_telemetry() {
     read_battery();
     // Build a TX copy so the local Map keeps showing the REAL readings while we
     // broadcast whatever the user configured (real / custom / charging).
-    static TelemetryData tx;  // see the note above: too large for a stack frame
+    TelemetryData& tx = work_.tx;  // see the note above: too large for a stack frame
     tx = telemetry_;
     apply_telemetry_overrides(tx);
     // Fields the device has no sensor for, as the user filled them in. Collected before
     // anything is decided: a metric someone entered by hand is itself a reason to send
     // the message it belongs to, even when the rest of that group is switched off.
-    static TelemetryData::ExtraMetric extras[NUM_EXTRA_METRICS];
+    TelemetryData::ExtraMetric* const extras = work_.extras;
     size_t n_extra = 0;
     bool have_power = false, have_health = false;
     for (size_t k = 0; k < NUM_EXTRA_METRICS; k++) {
@@ -8358,7 +8373,7 @@ void MeshtasticView::broadcast_telemetry() {
     if (!have[v]) return;
     telemetry_turn_ = (v + 1) % 5;
     uint8_t* const buf = pkt_scratch;
-    size_t len = router_.build_telemetry_tx(buf, sizeof(pkt_scratch), tx,
+    size_t len = router_.build_telemetry_tx(buf, PKT_SCRATCH_SIZE, tx,
                                             static_cast<TelemetryData::Variant>(v),
                                             extras, n_extra);
     if (len > 0 && queue_tx(buf, len)) {

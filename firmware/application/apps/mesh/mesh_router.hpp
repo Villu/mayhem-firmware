@@ -294,6 +294,7 @@ class MeshRouter {
     int channel_for_hash(uint8_t hash) const;
 
     std::array<SeenEntry, SEEN_CACHE_SIZE> seen_{};
+    TelemetryData tel_scratch_{};  // dispatch()'s working copy: too large for the stack
     size_t seen_head_{0};
 
     PacketCallback on_packet_{};

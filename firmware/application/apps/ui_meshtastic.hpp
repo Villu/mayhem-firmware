@@ -2344,6 +2344,22 @@ class MeshtasticChannelsView : public View {
 // ============================================================================
 
 class MeshtasticView : public View {
+    // Working memory that used to be static: 4.4 kB of the M0's RAM that stayed taken
+    // with the app closed, for buffers only this app uses. Now it lives and dies with
+    // the view. The first member on purpose: it is there before anything below is
+    // built (the crypto needs its part from the first key on) and goes last.
+    struct Work {
+        Work();
+        ~Work();
+        uint8_t pkt[meshtastic::PKT_MAX_SIZE];  // pkt_scratch
+        meshtastic::TelemetryData reply{};      // on_timer: the answer to a metrics request
+        meshtastic::TelemetryData tx{};         // broadcast_telemetry
+        meshtastic::TelemetryData::ExtraMetric extras[NUM_EXTRA_METRICS]{};
+        meshcore::GroupText group{};    // on_meshcore_group_text
+        meshcore::AdvertInfo advert{};  // on_meshcore_advert
+        meshcore::AdvertInfo stored{};  // load_mc_nodes, which the line above can call
+    } work_{};
+
    public:
     explicit MeshtasticView(NavigationView& nav);
     // Passphrase (or 32 hex characters, taken as a raw AES-128 key) -> channel key.

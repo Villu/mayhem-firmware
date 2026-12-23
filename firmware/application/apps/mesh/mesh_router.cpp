@@ -330,10 +330,10 @@ void MeshRouter::dispatch(const MeshPacket& pkt, bool deliver) {
         // from the moment it requested our metrics. want_response is what tells the
         // question from the answer.
         //
-        // Static, not a local: the full telemetry record covers every message in
+        // A member, not a local: the full telemetry record covers every message in
         // telemetry.proto and is far too large for this stack (the M0's main process
         // gets 4 KB, and this runs deep inside packet handling).
-        static TelemetryData tel;
+        TelemetryData& tel = tel_scratch_;
         tel = TelemetryData{};
         if (TelemetryData::decode(pkt.data.payload, pkt.data.payload_len, tel))
             node_db_.update_telemetry(pkt.header.from, tel);
