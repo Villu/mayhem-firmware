@@ -572,9 +572,15 @@ static void map_reserve_take() {
 // it. Asked the only way that is true: take the blocks and give them straight back.
 // chCoreStatus() cannot answer this (see below), and operator new answers it by
 // stopping the device on the red "Out of Memory" screen, serial shell and all.
+static void* heap_try(size_t bytes) {
+    void* p = chHeapAlloc(0x0, bytes);
+    if (!p && chibios::heap_take_core()) p = chHeapAlloc(0x0, bytes);
+    return p;
+}
+
 static bool heap_has(size_t bytes, size_t and_then = 0) {
-    void* const a = chHeapAlloc(0x0, bytes);
-    void* const b = (a && and_then) ? chHeapAlloc(0x0, and_then) : nullptr;
+    void* const a = heap_try(bytes);
+    void* const b = (a && and_then) ? heap_try(and_then) : nullptr;
     if (b) chHeapFree(b);
     if (a) chHeapFree(a);
     return a && (b || !and_then);

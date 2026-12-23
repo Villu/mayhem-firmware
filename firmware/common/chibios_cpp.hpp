@@ -45,6 +45,13 @@ size_t heap_used();
 using LowMemoryHook = bool (*)(size_t wanted);
 void set_low_memory_hook(LowMemoryHook hook);
 
+#if defined(LPC43XX_M0)
+/* Gives what is left of the core to the heap, where it joins a freed block beside it.
+ * operator new does this by itself before it gives up; for code that asks the heap
+ * directly whether something would fit. False when there was nothing to give. */
+bool heap_take_core();
+#endif
+
 } /* namespace chibios */
 
 #endif /*__CHIBIOS_CPP_H__*/
