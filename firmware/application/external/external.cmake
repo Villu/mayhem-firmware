@@ -492,6 +492,10 @@ set(EXTCPPSRC
 	external/wifi_rx/main.cpp
 	external/wifi_rx/ui_wifi_rx.cpp
 
+	#fpv_rx
+	external/fpv_rx/main.cpp
+	external/fpv_rx/ui_fpv_rx.cpp
+
 	#antplus_rx
 	external/antplus_rx/main.cpp
 	external/antplus_rx/ui_antplus_rx.cpp
@@ -630,6 +634,7 @@ set(EXTAPPLIST
 	nr_rx
 	umts_rx
 	wifi_rx
+	fpv_rx
 	antplus_rx
 	ehs_rx
 	wifi_tx
