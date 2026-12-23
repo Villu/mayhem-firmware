@@ -102,19 +102,20 @@ class FpvRxView : public View {
 
     NavigationView& nav_;
 
-    /* The frequency is set in the constructor: RadioState takes 32 bits, and
-     * 5.8 GHz does not fit. */
+    /* The frequency is set in the constructor: RadioState takes 32 bits of Hz,
+     * and 5.8 GHz does not fit. For the same reason it is saved here and not
+     * as the common rx_frequency. */
     RxRadioState radio_state_{ReceiverModel::Mode::SpectrumAnalysis};
 
-    uint8_t polarity_{0};       /* 0 auto, 1 as received, 2 turned over */
-    uint32_t frequency_khz_{0}; /* kept here: the common setting is 32 bits of Hz, too few for 5.8 GHz */
+    uint8_t polarity_{0}; /* 0 auto, 1 as received, 2 turned over */
+    uint64_t frequency_{0};
 
     app_settings::SettingsManager settings_{
         "rx_fpv_video",
         app_settings::Mode::RX,
         {
             {"polarity"sv, &polarity_},
-            {"frequency_khz"sv, &frequency_khz_},
+            {"frequency"sv, &frequency_},
         }};
 
     std::array<ui::Color, 256> grey_{};

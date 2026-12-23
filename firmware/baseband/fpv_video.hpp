@@ -31,10 +31,10 @@
  * the phase at the start, so skipping every second sample costs no noise;
  * it only halves the range a step can be read in, to +-5 MHz.
  *
- * (The first version multiplied neighbouring samples, Ia*Qb - Ib*Qa = A^2
- * sin(step). Indoors the strength A differs across the channel, by a factor
- * of three in power between sync tip and white, and drifts as anything
- * moves: the picture's brightness and contrast drifted with it.)
+ * Using only the phase matters indoors: reflections make the signal several
+ * times stronger at one end of the channel than at the other, and that
+ * changes as things move. A detector whose output grows with the strength
+ * turns it into drifting brightness and contrast.
  *
  * Lines are found by their sync pulse: the lowest 24-value sum near where the
  * flywheel expects it (anywhere in the line after twelve lines without one).
@@ -44,8 +44,8 @@
  * a burst from another transmitter then freezes a band instead of filling it
  * with noise.
  *
- * Plain C++, no firmware headers: the same file builds on a PC
- * (tools/fpv_bench in the hackrf project) to run recordings through it. */
+ * Plain C++, no firmware headers: the same file builds on a PC, to run
+ * recordings through it. */
 
 #ifndef __FPV_VIDEO_H__
 #define __FPV_VIDEO_H__
@@ -492,7 +492,8 @@ class VideoDecoder {
         if (lines == 312 || lines == 313) std = Standard::PAL;
         if (coasted_ >= 12) std = Standard::None; /* half a second on the count alone: let go */
 
-        const uint8_t lock = static_cast<uint8_t>((static_cast<uint32_t>(field_good_) * 100) / (lines ? lines : 1));
+        const uint32_t good = field_good_ < lines ? field_good_ : lines; /* carried lines count for the next field */
+        const uint8_t lock = static_cast<uint8_t>((good * 100) / (lines ? lines : 1));
         status_.standard = std;
         status_.field_lines = lines;
         status_.line_lock = lock;

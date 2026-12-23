@@ -1124,11 +1124,14 @@ DeclareTargets(PWIF wifi_rx)
 ### Analog FPV video RX
 #
 # External app image (fpv_rx). The decoder is fpv_video.hpp, which also builds on a PC.
+# HackRF Pro only: it needs about 111 kB of M4 RAM.
 
-set(MODE_CPPSRC
-	proc_fpv_rx.cpp
-)
-DeclareTargets(PFPV fpv_rx)
+if(BOARD STREQUAL "PRALINE")
+	set(MODE_CPPSRC
+		proc_fpv_rx.cpp
+	)
+	DeclareTargets(PFPV fpv_rx)
+endif()
 
 ### Wi-Fi 802.11b TX
 

@@ -32,6 +32,11 @@
 #include "fpv_video.hpp"
 #include "message.hpp"
 
+/* The picture, the phase table and the sample buffers come to about 111 kB. */
+#if defined(PORTAPACK_M4_RAM_SIZE)
+static_assert(PORTAPACK_M4_RAM_SIZE >= 131072, "fpv_rx needs the HackRF Pro's 128 kB of M4 RAM");
+#endif
+
 /* Analog FPV video for the external app fpv_rx: 20 MS/s in, one 240 x 180
  * grey picture per field out. The picture stays in this core's memory; the
  * M0 is told where it is, draws it, and clears `busy_`. Until then the

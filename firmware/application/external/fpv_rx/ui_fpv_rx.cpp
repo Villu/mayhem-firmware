@@ -85,7 +85,7 @@ FpvRxView::FpvRxView(NavigationView& nav)
 
     /* The frequency of last time; on the first start the commonest channel. */
     {
-        const rf::Frequency saved = static_cast<rf::Frequency>(frequency_khz_) * 1000;
+        const rf::Frequency saved = static_cast<rf::Frequency>(frequency_);
         field_frequency.set_value(saved >= kLowestFrequency ? saved : kDefaultFrequency);
     }
     sync_channel_to_frequency();
@@ -124,7 +124,7 @@ FpvRxView::FpvRxView(NavigationView& nav)
 
 FpvRxView::~FpvRxView() {
     if (scan_ != Scan::Off) receiver_model.set_target_frequency(scan_return_);
-    frequency_khz_ = static_cast<uint32_t>(receiver_model.target_frequency() / 1000);
+    frequency_ = static_cast<uint64_t>(receiver_model.target_frequency());
     receiver_model.disable();
     baseband::shutdown();
 }
