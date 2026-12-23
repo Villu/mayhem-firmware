@@ -4756,7 +4756,10 @@ void MeshtasticChannelsView::open_row(size_t row) {
 // A Meshtastic row was chosen while the chat was on MeshCore: hand it back first, so the
 // row's own action (switch, rename) sees the Meshtastic state it expects.
 void MeshtasticChannelsView::leave_meshcore() {
-    if (!mc_open_) return;
+    // Not only when a MeshCore channel is on screen: from a private thread the chat
+    // falls back to the stored one, so "0 NarrowFast" picked there led to MeshCore
+    // Public and the next text went out on the wrong network.
+    if (!mc_shown_) return;
     mc_open_ = false;
     mc_which_ = 0;
     if (on_mc_) on_mc_(0);
@@ -4801,7 +4804,7 @@ void MeshtasticChannelsView::select_or_edit(int i) {
     if (!enabled_[i] || names_[i].empty()) {
         // Empty slot -> set the NAME (one keyboard). Enables + activates it.
         edit_custom(i);
-    } else if (*active_ == static_cast<uint8_t>(i + 1)) {
+    } else if (*active_ == static_cast<uint8_t>(i + 1) && !open_dm_) {
         // Already active -> set/change the encryption KEY (one keyboard, empty =
         // unencrypted). A SEPARATE prompt, never nested after the name - the old
         // name->key nesting read as "the keyboard won't close".
@@ -4810,7 +4813,9 @@ void MeshtasticChannelsView::select_or_edit(int i) {
                         set_dirty(); }, false);
     } else {
         // Configured but not active -> switch to it and return to the chat.
+        leave_meshcore();
         *active_ = static_cast<uint8_t>(i + 1);
+        if (open_dm_ && on_dm_) on_dm_(meshtastic::BROADCAST_ADDR);  // out of a private thread, as for the primary
         if (on_change_) on_change_();
         nav_.pop();
     }
