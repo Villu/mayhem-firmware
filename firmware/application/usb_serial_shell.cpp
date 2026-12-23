@@ -269,11 +269,15 @@ static void cmd_write_memory(BaseSequentialStream* chp, int argc, char* argv[]) 
         return;
     }
 
-    uint32_t address = (uint32_t)strtol(argv[0], NULL, 16);
-    uint32_t value = (uint32_t)strtol(argv[1], NULL, 16);
+    uint32_t address = strtoul(argv[0], NULL, 16);
+    uint32_t value = strtoul(argv[1], NULL, 16);
 
     if (value_length == 10) {
         uint32_t* data_pointer = (uint32_t*)address;
+        if (address & 3) {
+            chprintf(chp, "error: address must be a multiple of 4\r\n");
+            return;
+        }
         *data_pointer = value;
     } else {
         uint8_t* data_pointer = (uint8_t*)address;
@@ -289,7 +293,7 @@ static void cmd_read_memory(BaseSequentialStream* chp, int argc, char* argv[]) {
         return;
     }
 
-    int address = (int)strtol(argv[0], NULL, 16);
+    uint32_t address = strtoul(argv[0], NULL, 16);
     if (address & 3) {
         // A word read from an unaligned address is a Hard Fault on the M0: the device
         // stopped on a Guru screen for one mistyped (or miscomputed) address.
