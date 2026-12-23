@@ -40,9 +40,11 @@ size_t g_oom_size = 0;
 extern "C" uint8_t __heap_end__[];
 static void note_oom(size_t size) {
     g_oom_size = size;
+#if defined(LPC43XX_M0)
     auto* const p = reinterpret_cast<volatile uint32_t*>(__heap_end__) - 2;
     p[0] = 0x4F4F4D21;
     p[1] = size;
+#endif
 }
 
 static chibios::LowMemoryHook g_low_memory_hook = nullptr;
@@ -65,8 +67,9 @@ void set_low_memory_hook(LowMemoryHook hook) {
 //
 // This hands all that is left of the core to the heap as one block and frees it, which
 // joins it to a freed block that ends where it starts. From then on the core is empty
-// and everything is the heap's; nothing else takes from the core once the system runs.
-// The last 16 bytes stay out: note_oom()'s two words are there.
+// and everything is the heap's: chCoreStatus() reads next to nothing, so free memory is
+// chibios::heap_size() - chibios::heap_used(). Nothing in the application takes from the
+// core directly. The last 16 bytes stay out: note_oom()'s two words are there.
 namespace chibios {
 
 bool heap_take_core() {

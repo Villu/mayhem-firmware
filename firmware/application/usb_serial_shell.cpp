@@ -20,6 +20,7 @@
  */
 
 #include "usb_serial_shell.hpp"
+#include "chibios_cpp.hpp"
 #include "event_m0.hpp"
 #include "baseband_api.hpp"
 #include "core_control.hpp"
@@ -273,11 +274,11 @@ static void cmd_write_memory(BaseSequentialStream* chp, int argc, char* argv[]) 
     uint32_t value = strtoul(argv[1], NULL, 16);
 
     if (value_length == 10) {
-        uint32_t* data_pointer = (uint32_t*)address;
         if (address & 3) {
             chprintf(chp, "error: address must be a multiple of 4\r\n");
             return;
         }
+        uint32_t* data_pointer = (uint32_t*)address;
         *data_pointer = value;
     } else {
         uint8_t* data_pointer = (uint8_t*)address;
@@ -1198,7 +1199,7 @@ static void cmd_sysinfo(BaseSequentialStream* chp, int argc, char* argv[]) {
     }
     auto utilisation = get_cpu_utilisation_in_percent();
     std::string info =
-        "M0 heap: " + to_string_dec_uint(chCoreStatus()) + "\r\n" +
+        "M0 heap: " + to_string_dec_uint(chibios::heap_size() - chibios::heap_used()) + "\r\n" +
         "M0 stack: " + to_string_dec_uint((uint32_t)get_free_stack_space()) + "\r\n" +
         "M0 cpu%: " + to_string_dec_uint(utilisation) + "\r\n" +
         "M4 heap: " + to_string_dec_uint(shared_memory.m4_heap_usage) + "\r\n" +
