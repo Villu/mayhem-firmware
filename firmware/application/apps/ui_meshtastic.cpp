@@ -6,6 +6,7 @@
  */
 
 #include "ui_meshtastic.hpp"
+#include "chibios_cpp.hpp"
 #include "ui_qrcode.hpp"
 #include "debug.hpp"
 #include "ch.h"
@@ -556,9 +557,13 @@ static void map_reserve_take() {
 // 4904 after the reservation against the ~2550 the settings pages actually take. The
 // numbers are the reason it is back, and the same numbers are what to check if it
 // misbehaves again.
-static void map_reserve_restore() {
-    if (!g_map_reserve) g_map_reserve = chHeapAlloc(0x0, sizeof(GeoMapView));
-}
+//
+// Since the merge with upstream the app starts with about 5.9 kB beside the
+// reservation, in pieces of 1 to 2 kB, and a settings page is 1.2 to 1.5 kB plus its
+// strings: opening Profile after the MeshCore page stopped the device ("want 720").
+// So the reservation is no longer the map's alone. It is what operator new falls back
+// on before it gives up (map_reserve_give_up), whoever is asking, and the timer takes
+// it back once the main view is on top again and the heap can spare it.
 
 // Whether the allocator can serve `bytes` in one piece - and `and_then` more beside
 // it. Asked the only way that is true: take the blocks and give them straight back.
@@ -570,6 +575,32 @@ static bool heap_has(size_t bytes, size_t and_then = 0) {
     if (b) chHeapFree(b);
     if (a) chHeapFree(a);
     return a && (b || !and_then);
+}
+
+// Room the app wants to keep beside the reservation before it takes it (back).
+constexpr size_t RESERVE_SPARE = 1024;
+
+static void map_reserve_restore() {
+    if (!g_map_reserve && heap_has(sizeof(GeoMapView), RESERVE_SPARE))
+        g_map_reserve = chHeapAlloc(0x0, sizeof(GeoMapView));
+}
+
+// The allocator's last resort (chibios::set_low_memory_hook), and the chat's before it
+// drops its message cards. Any thread may end up here, hence the lock around the
+// pointer; the free itself is the allocator's business.
+static bool map_reserve_give_up(size_t) {
+    chSysLock();
+    void* const held = g_map_reserve;
+    g_map_reserve = nullptr;
+    chSysUnlock();
+    if (!held) return false;
+    chHeapFree(held);
+    return true;
+}
+
+// heap_has(), with the reservation thrown in when that is what it takes.
+static bool room_for(size_t bytes, size_t and_then = 0) {
+    return heap_has(bytes, and_then) || (map_reserve_give_up(0) && heap_has(bytes, and_then));
 }
 
 // The hour and minute a message was sent or heard, for its card.
@@ -1873,7 +1904,7 @@ bool MeshtasticChatView::on_touch(const TouchEvent event) {
     const size_t idx = console_.message_at(y);  // message_at subtracts its own top
     if (idx >= messages_.size()) return false;
     if (event.type != TouchEvent::Type::End) return true;
-    if (!heap_has(sizeof(MeshtasticMessageView), 256)) {
+    if (!room_for(sizeof(MeshtasticMessageView), 256)) {
         write_console("* low memory: no room for the message card\n");
         return true;
     }
@@ -2006,7 +2037,7 @@ void MeshtasticChatView::shed_messages() {
 // The cards are a convenience and the chat is not: when memory is short they are what
 // goes. A message still waiting for its receipt loses its dot's update with them.
 bool MeshtasticChatView::make_room(size_t bytes) {
-    if (heap_has(bytes)) return true;
+    if (room_for(bytes)) return true;
     if (!messages_.capacity()) return false;
     shed_messages();
     console_.write_tech("* low memory: message cards dropped\n");
@@ -6397,6 +6428,7 @@ MeshtasticView::MeshtasticView(NavigationView& nav)
     // every page by reference. A page asks for this when it closes, not on every
     // encoder click, and the request only arms a timer here.
     map_reserve_restore();  // claim the map's room while the heap is still whole
+    chibios::set_low_memory_hook(map_reserve_give_up);
     hooks_.apply = [this]() { apply_delay_ = APPLY_DELAY_TICKS; };
     hooks_.apply_radio = [this]() {
         apply_delay_ = APPLY_DELAY_TICKS;
@@ -6473,6 +6505,11 @@ MeshtasticView::MeshtasticView(NavigationView& nav)
 }
 
 MeshtasticView::~MeshtasticView() {
+    // The reservation is this app's: left in place it stayed allocated after the app
+    // closed, 3.9 kB in the middle of the heap that every app opened afterwards had
+    // to do without.
+    chibios::set_low_memory_hook(nullptr);
+    map_reserve_give_up(0);
     if (mc_nodes_dirty_) save_mc_nodes();  // a MeshCore contact or thread not yet on the card
     // The nodes still in memory go to the card too, so the All list survives a restart.
     {
@@ -7632,6 +7669,10 @@ void MeshtasticView::on_timer() {
     // not the whole tab, so a live reading costs nothing visually.
     if (uptime_ticks_ % 60 == 30)
         read_battery();
+
+    // The reservation, if a page had to borrow it: back once this view is on top again
+    // (a covered view has no parent) and the heap can spare it.
+    if (uptime_ticks_ % 60 == 45 && parent()) map_reserve_restore();
 
     // Telemetry (device + environment metrics) every ~5 min. The ctor seeds
     // telemetry_timer_ so the first one goes out ~8 s after start.

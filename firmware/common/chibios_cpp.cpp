@@ -45,8 +45,20 @@ static void note_oom(size_t size) {
     p[1] = size;
 }
 
-void* operator new(size_t size) {
+static chibios::LowMemoryHook g_low_memory_hook = nullptr;
+
+namespace chibios {
+
+void set_low_memory_hook(LowMemoryHook hook) {
+    g_low_memory_hook = hook;
+}
+
+} /* namespace chibios */
+
+static void* alloc_or_stop(size_t size) {
     void* p = chHeapAlloc(0x0, size);
+    while (p == nullptr && g_low_memory_hook && g_low_memory_hook(size))
+        p = chHeapAlloc(0x0, size);
     if (p == nullptr) {
         note_oom(size);
         chDbgPanic("Out of Memory");
@@ -54,13 +66,12 @@ void* operator new(size_t size) {
     return p;
 }
 
+void* operator new(size_t size) {
+    return alloc_or_stop(size);
+}
+
 void* operator new[](size_t size) {
-    void* p = chHeapAlloc(0x0, size);
-    if (p == nullptr) {
-        note_oom(size);
-        chDbgPanic("Out of Memory");
-    }
-    return p;
+    return alloc_or_stop(size);
 }
 
 void operator delete(void* p) noexcept {

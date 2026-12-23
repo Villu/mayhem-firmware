@@ -38,6 +38,13 @@ namespace chibios {
 size_t heap_size();
 size_t heap_used();
 
+/* Asked when an allocation cannot be served, before the device stops on "Out of
+ * Memory". Whoever holds memory it can do without releases some and returns true, and
+ * the allocation is tried again; false means there was nothing left to give. It can be
+ * called from any thread. */
+using LowMemoryHook = bool (*)(size_t wanted);
+void set_low_memory_hook(LowMemoryHook hook);
+
 } /* namespace chibios */
 
 #endif /*__CHIBIOS_CPP_H__*/
