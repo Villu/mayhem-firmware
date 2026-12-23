@@ -2280,8 +2280,17 @@ namespace {
 // threads was enough to leave less contiguous memory than the on-screen keyboard needs
 // (4848 B) and composing a message died with "Out of memory". A fixed tail costs the
 // same on every call, and the console keeps only 28 lines anyway.
+//
+// It is taken from the heap for the length of one load_history() call. As a static it
+// cost every app in the firmware a kilobyte of RAM, the Mesh app included, and with
+// history saving off (the default) it was never used at all.
 constexpr size_t HIST_TAIL = 1024;
-char hist_buf[HIST_TAIL];
+struct HistBuf {
+    char* const p = static_cast<char*>(chHeapAlloc(nullptr, HIST_TAIL));
+    ~HistBuf() {
+        if (p) chHeapFree(p);
+    }
+};
 }  // namespace
 
 // Which of our in-flight messages owns the line whose delivery byte sits at `off`.
@@ -2407,6 +2416,9 @@ void MeshtasticChatView::load_history() {
     if (f->open(path).is_valid()) return;
     const size_t size = f->size();
     if (!size) return;
+    const HistBuf hist;
+    char* const hist_buf = hist.p;
+    if (!hist_buf) return;  // no room: the chat starts empty, the file is untouched
     const size_t want = std::min<size_t>(size, HIST_TAIL);
     f->seek(size - want);
     const auto rd = f->read(hist_buf, want);
