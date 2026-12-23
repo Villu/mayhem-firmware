@@ -34,10 +34,21 @@
 // 900 bytes and broke their 32 kB ceiling, so the panic screen prints it instead.
 size_t g_oom_size = 0;
 
+// The same number, left in the last two words of the M0's RAM, which start-up does not
+// clear: after a restart `read_memory 0x2000FFF8` still shows what could not be served
+// (0x4F4F4D21 "OOM!" and the size). For tests where nobody is there to read the screen.
+extern "C" uint8_t __heap_end__[];
+static void note_oom(size_t size) {
+    g_oom_size = size;
+    auto* const p = reinterpret_cast<volatile uint32_t*>(__heap_end__) - 2;
+    p[0] = 0x4F4F4D21;
+    p[1] = size;
+}
+
 void* operator new(size_t size) {
     void* p = chHeapAlloc(0x0, size);
     if (p == nullptr) {
-        g_oom_size = size;
+        note_oom(size);
         chDbgPanic("Out of Memory");
     }
     return p;
@@ -46,7 +57,7 @@ void* operator new(size_t size) {
 void* operator new[](size_t size) {
     void* p = chHeapAlloc(0x0, size);
     if (p == nullptr) {
-        g_oom_size = size;
+        note_oom(size);
         chDbgPanic("Out of Memory");
     }
     return p;
