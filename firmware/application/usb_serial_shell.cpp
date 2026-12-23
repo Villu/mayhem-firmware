@@ -290,6 +290,12 @@ static void cmd_read_memory(BaseSequentialStream* chp, int argc, char* argv[]) {
     }
 
     int address = (int)strtol(argv[0], NULL, 16);
+    if (address & 3) {
+        // A word read from an unaligned address is a Hard Fault on the M0: the device
+        // stopped on a Guru screen for one mistyped (or miscomputed) address.
+        chprintf(chp, "error: address must be a multiple of 4\r\n");
+        return;
+    }
     uint32_t* data_pointer = (uint32_t*)address;
 
     chprintf(chp, "%x\r\n", *data_pointer);
