@@ -340,13 +340,17 @@ class VideoDecoder {
     uint32_t t0_{0};   /* the clock when this feed() began */
     bool hold_{false}; /* keep a row whose line has no pulse */
 
-    /* Colour. A step is the turn of the phase between two samples that are
-     * looked at (every second one): 0.1 us. Step j ends on sample 2j, and
-     * value V of lum_ is steps 2V - 1, 2V and 2V + 1. */
-    static constexpr size_t kBurstTaps = 21;   /* 7.5 cycles of the burst's 9 */
-    static constexpr uint32_t kBurstAt = 57;   /* its first step, from the sync edge */
-    static constexpr size_t kCellTaps = 7;     /* 2.5 cycles, the middle half of a cell */
-    static constexpr uint32_t kCellMiddle = 3; /* first step of those, within the cell's 14 */
+    /* Colour. A step is the turn of the phase from one sample to the next:
+     * 0.05 us. Every sample is looked at, though the colour alone would be
+     * content with every second one: a transmitter that carries sound sends
+     * it on a carrier at 6.5 or 6.0 MHz, two or three times the size of the
+     * burst, and at every second sample 6.5 MHz cannot be told from 3.5.
+     * The sums are also made blind to those two: see store_taps(). Value V
+     * of lum_ ends on sample 4V. */
+    static constexpr size_t kBurstTaps = 28;   /* 5 cycles of the burst's 9 */
+    static constexpr uint32_t kBurstAt = 119;  /* its first sample, from the sync edge */
+    static constexpr size_t kCellTaps = 10;    /* 1.8 cycles, in the middle of a cell */
+    static constexpr uint32_t kCellMiddle = 9; /* first sample of those, within the cell's 28 */
     static constexpr int32_t kTapScale = 127;
 
     struct Block {
@@ -361,6 +365,7 @@ class VideoDecoder {
     uint32_t taps_burst_[kBurstTaps]; /* cos in the low half, sin in the high */
     uint32_t taps_cell_[kChromaCells * kCellTaps];
     float gain_u_{0.0f}, gain_v_{0.0f};
+    float burst_per_depth_{0.0f}; /* what a burst of the usual size sums to, for a sync pulse 1 deep */
     alignas(4) int8_t chroma_[kChromaLines][kChromaBytes];
 
     float burst_usual_{0.0f}; /* the burst's size, squared: the last field's mean */
@@ -372,7 +377,7 @@ class VideoDecoder {
     bool colour_wanted_{false};
     /* The lines whose colour is being read, the older first. */
     struct Job {
-        uint32_t burst;   /* the burst's first step */
+        uint32_t burst;   /* the burst's first sample */
         uint32_t first;   /* the first cell's */
         uint32_t flat[2]; /* a bit for each cell that lies on even grey */
         int32_t depth;    /* of the sync pulse, when the line was placed */
@@ -733,17 +738,16 @@ class VideoDecoder {
     }
 
     /* The table: for every step that is read, the subcarrier's cosine and
-     * sine at that step, counted from the line's sync edge. One step turns it
-     * by 3.579545 MHz / 10 MHz of a turn. Each stretch that is summed (the
-     * burst, the middle of each cell) has its mean taken out, so that the
-     * level the colour rides on, the grey itself, adds nothing. */
+     * sine at that step, counted from the line's sync edge. One sample turns
+     * it by 3.579545 MHz / 20 MHz of a turn. */
     void build_taps() {
-        constexpr float kCos = -0.62746879f, kSin = 0.77864172f;
+        constexpr float kCos = 0.43158499f, kSin = 0.90207228f;
+        constexpr uint32_t kPitch = 4 * kCellValues; /* samples from cell to cell */
         float c = 1.0f, s = 0.0f;
         float wc[kBurstTaps], ws[kBurstTaps];
         float gain_burst = 0.0f, gain_cells = 0.0f;
-        const uint32_t first_cell = 2 * (59 - kChromaLead) + kCellMiddle; /* NTSC: picture_at_ */
-        const uint32_t end = first_cell + 2 * kCellValues * (kChromaCells - 1) + kCellTaps;
+        const uint32_t first_cell = 4 * (59 - kChromaLead) + kCellMiddle; /* NTSC: picture_at_ */
+        const uint32_t end = first_cell + kPitch * (kChromaCells - 1) + kCellTaps;
         for (uint32_t k = 0; k < end; k++) {
             if (k >= kBurstAt && k < kBurstAt + kBurstTaps) {
                 wc[k - kBurstAt] = c;
@@ -751,11 +755,11 @@ class VideoDecoder {
                 if (k == kBurstAt + kBurstTaps - 1) gain_burst = store_taps(taps_burst_, wc, ws, kBurstTaps);
             }
             if (k >= first_cell) {
-                const uint32_t in = (k - first_cell) % (2 * kCellValues);
+                const uint32_t in = (k - first_cell) % kPitch;
                 if (in < kCellTaps) {
                     wc[in] = c;
                     ws[in] = s;
-                    if (in == kCellTaps - 1) gain_cells += store_taps(&taps_cell_[((k - first_cell) / (2 * kCellValues)) * kCellTaps], wc, ws, kCellTaps);
+                    if (in == kCellTaps - 1) gain_cells += store_taps(&taps_cell_[((k - first_cell) / kPitch) * kCellTaps], wc, ws, kCellTaps);
                 }
             }
             const float n = c * kCos - s * kSin;
@@ -769,21 +773,66 @@ class VideoDecoder {
         const float scale = 128.0f * 0.2f * 1048576.0f * gain_burst / (gain_cells / static_cast<float>(kChromaCells));
         gain_u_ = -scale;
         gain_v_ = scale;
+        /* The burst is half as large as the sync pulse is deep. A step is a
+         * sixth of the time a grey value is taken over, and a wave at the
+         * burst's frequency shows in it 0.533 / 6.75 of its size; a little
+         * more is found on real signals. */
+        burst_per_depth_ = 0.085f * gain_burst;
     }
 
-    /* Returns what a wave of size 1 at the table's frequency sums to. */
-    static float store_taps(uint32_t* const taps, const float* const wc, const float* const ws, const size_t n) {
-        float mc = 0.0f, ms = 0.0f;
+    /* Returns what a wave of size 1 at the table's frequency sums to.
+     *   A sum must not see three things: the level the colour rides on (the
+     * grey itself), and the sound carriers at 6.5 and 6.0 MHz. What the taps
+     * have in common with those five shapes (a level, and a cosine and a sine
+     * for each carrier) is taken out of them: least squares, five unknowns. */
+    static float store_taps(uint32_t* const taps, float* const wc, float* const ws, const size_t n) {
+        constexpr size_t kBlind = 5;
+        static constexpr float kTurn[2][2] = {{-0.45399050f, 0.89100652f}, {-0.30901699f, 0.95105652f}}; /* a sample's, at 6.5 and 6.0 MHz */
+        float g[kBlind][kBlind + 2] = {};
+        float b[kBlind];
+        float e[2][2];
+        const auto shapes = [&b, &e](const bool restart) {
+            b[0] = 1.0f;
+            for (size_t f = 0; f < 2; f++) {
+                if (restart) {
+                    e[f][0] = 1.0f;
+                    e[f][1] = 0.0f;
+                }
+                b[1 + 2 * f] = e[f][0];
+                b[2 + 2 * f] = e[f][1];
+                const float turned = e[f][0] * kTurn[f][0] - e[f][1] * kTurn[f][1];
+                e[f][1] = e[f][1] * kTurn[f][0] + e[f][0] * kTurn[f][1];
+                e[f][0] = turned;
+            }
+        };
         for (size_t k = 0; k < n; k++) {
-            mc += wc[k];
-            ms += ws[k];
+            shapes(k == 0);
+            for (size_t i = 0; i < kBlind; i++) {
+                for (size_t j = 0; j < kBlind; j++) g[i][j] += b[i] * b[j];
+                g[i][kBlind] += b[i] * wc[k];
+                g[i][kBlind + 1] += b[i] * ws[k];
+            }
         }
-        mc /= static_cast<float>(n);
-        ms /= static_cast<float>(n);
+        for (size_t i = 0; i < kBlind; i++) {
+            const float d = 1.0f / g[i][i];
+            for (size_t j = 0; j < kBlind + 2; j++) g[i][j] *= d;
+            for (size_t r = 0; r < kBlind; r++) {
+                if (r == i) continue;
+                const float f = g[r][i];
+                for (size_t j = 0; j < kBlind + 2; j++) g[r][j] -= f * g[i][j];
+            }
+        }
+        for (size_t k = 0; k < n; k++) {
+            shapes(k == 0);
+            for (size_t i = 0; i < kBlind; i++) {
+                wc[k] -= g[i][kBlind] * b[i];
+                ws[k] -= g[i][kBlind + 1] * b[i];
+            }
+        }
         int32_t sc = 0, ss = 0, power = 0;
         int16_t c[kBurstTaps], s[kBurstTaps];
         for (size_t k = 0; k < n; k++) {
-            const float fc = (wc[k] - mc) * kTapScale, fs = (ws[k] - ms) * kTapScale;
+            const float fc = wc[k] * kTapScale, fs = ws[k] * kTapScale;
             c[k] = static_cast<int16_t>(fc < 0 ? fc - 0.5f : fc + 0.5f);
             s[k] = static_cast<int16_t>(fs < 0 ? fs - 0.5f : fs + 0.5f);
             sc += c[k];
@@ -798,43 +847,71 @@ class VideoDecoder {
         return static_cast<float>(power) / (2.0f * kTapScale);
     }
 
-    /* N steps from sample p on, every second sample, against N taps. */
+    /* N steps from sample p on against N taps. */
     template <size_t N>
-    __attribute__((always_inline)) inline void sum_steps(const sample_t* const p, const uint32_t* const taps, int32_t& c, int32_t& s) const {
+    __attribute__((always_inline)) inline void sum_steps(const sample_t* p, const uint32_t* taps, int32_t& c, int32_t& s) const {
         const uint8_t* const tab = phase_;
         uint32_t prev = tab[p[0] >> 1];
         int32_t ac = 0, as = 0;
+#if defined(__arm__) && defined(__ARM_FEATURE_DSP)
+        /* By hand, eight instructions a step and no loop: the compiler does
+         * not use the multiply that takes a tap's upper half as it lies. Two
+         * steps a turn, the second with the two registers the other way
+         * round, so the phase a step ended on is never moved. */
+        static_assert(N % 2 == 0, "two steps a turn");
+        static_assert(sizeof(sample_t) == 2, "a sample is two bytes on");
+        uint32_t next, w;
+        // clang-format off
+#define FPV_STEP(A, B)                    \
+    "ldrh " A ", [%[p], #2]!\n"           \
+    "ldr %[w], [%[taps]], #4\n"           \
+    "lsr " A ", " A ", #1\n"              \
+    "ldrb " A ", [%[tab], " A "]\n"       \
+    "sub " B ", " A ", " B "\n"           \
+    "sxtb " B ", " B "\n"                 \
+    "smlabb %[ac], " B ", %[w], %[ac]\n"  \
+    "smlabt %[as], " B ", %[w], %[as]\n"
+        __asm__ volatile(".rept %c[n]\n"
+                         FPV_STEP("%[next]", "%[prev]")
+                         FPV_STEP("%[prev]", "%[next]")
+                         ".endr\n"
+                         : [p] "+r"(p), [taps] "+r"(taps), [prev] "+r"(prev), [ac] "+r"(ac), [as] "+r"(as), [next] "=&r"(next), [w] "=&r"(w)
+                         : [tab] "r"(tab), [n] "i"(N / 2)
+                         : "cc", "memory");
+#undef FPV_STEP
+        // clang-format on
+#else
         for (size_t k = 0; k < N; k++) {
-            const uint32_t phase = tab[p[2 * k + 2] >> 1];
+            const uint32_t phase = tab[p[k + 1] >> 1];
             const int32_t step = static_cast<int8_t>(phase - prev);
             prev = phase;
             const int32_t w = static_cast<int32_t>(taps[k]);
             ac += static_cast<int16_t>(step) * static_cast<int16_t>(w);
             as += static_cast<int16_t>(step) * (w >> 16);
         }
+#endif
         c = ac;
         s = as;
     }
 
-    /* Steps `step` .. `step + N - 1`, wherever their samples are now. False
-     * when they are gone, or not all in yet. */
+    /* N steps from sample number `first` on, wherever the samples are now.
+     * False when they are gone, or not all in yet. */
     template <size_t N>
-    bool steps(const uint32_t step, const uint32_t* const taps, int32_t& c, int32_t& s) const {
-        const uint32_t first = 2 * (step - 1);
+    bool steps(const uint32_t first, const uint32_t* const taps, int32_t& c, int32_t& s) const {
         for (size_t b = 0; b < 3; b++) {
             const Block& block = blocks_[b];
             const uint32_t at = first - block.first;
             if (at >= block.count) continue;
-            if (at + 2 * N < block.count) {
+            if (at + N < block.count) {
                 sum_steps<N>(block.p + at, taps, c, s);
                 return true;
             }
             if (b == 0) return false;
             /* Across two buffers: put the samples side by side first. */
-            sample_t both[2 * N + 1];
+            sample_t both[N + 1];
             for (size_t k = 0; k <= N; k++) {
-                const uint32_t i = at + 2 * static_cast<uint32_t>(k);
-                both[2 * k] = i < block.count ? block.p[i] : blocks_[b - 1].p[i - block.count];
+                const uint32_t i = at + static_cast<uint32_t>(k);
+                both[k] = i < block.count ? block.p[i] : blocks_[b - 1].p[i - block.count];
             }
             sum_steps<N>(both, taps, c, s);
             return true;
@@ -850,9 +927,9 @@ class VideoDecoder {
      * before it. Three of the cell's seven values are asked. */
     void chroma_ask(const int32_t at, int8_t* const cells) {
         Job& job = job_[jobs_++];
-        const uint32_t edge = 2 * (lum_first_ + static_cast<uint32_t>(at)); /* in steps */
+        const uint32_t edge = 4 * (lum_first_ + static_cast<uint32_t>(at)); /* in samples */
         job.burst = edge + kBurstAt;
-        job.first = edge + 2 * (picture_at_ - kChromaLead) + kCellMiddle;
+        job.first = edge + 4 * (picture_at_ - kChromaLead) + kCellMiddle;
         job.cells = cells;
         job.next = kBurstNext;
         /* A line that is not finished has its first cells renewed and not
@@ -889,11 +966,11 @@ class VideoDecoder {
             if (!steps<kBurstTaps>(job.burst, taps_burst_, bc, bs)) return false;
             chroma_tried_++;
 
-            /* A burst of the usual size, 40 units peak to peak where the sync
-             * pulse is 40 deep, sums to about 190 times that depth as it is
-             * counted here. Less than a third: none, or lost in noise. */
+            /* A burst of the usual size is 40 units peak to peak where the
+             * sync pulse is 40 deep. Less than a third: none, or lost in
+             * noise. */
             const float size2 = static_cast<float>(bc) * static_cast<float>(bc) + static_cast<float>(bs) * static_cast<float>(bs);
-            const float usual = 190.0f * static_cast<float>(job.depth);
+            const float usual = burst_per_depth_ * static_cast<float>(job.depth);
             if (size2 < usual * usual * 0.1f || size2 > usual * usual * 9.0f) return false;
             chroma_found_++;
 
@@ -927,12 +1004,12 @@ class VideoDecoder {
         const uint32_t from = job.next;
         const uint32_t low = job.backward ? kChromaCells - kCellsAtOnce - from : from;
         constexpr uint32_t kPitch = 4 * kCellValues; /* samples from cell to cell */
-        const uint32_t first = 2 * (job.first + 2 * kCellValues * low - 1);
+        const uint32_t first = job.first + kPitch * low;
         const sample_t* p = nullptr;
         for (size_t b = 0; b < 3; b++) {
             const uint32_t at = first - blocks_[b].first;
             if (at < blocks_[b].count) {
-                if (at + kPitch * (kCellsAtOnce - 1) + 2 * kCellTaps < blocks_[b].count) p = blocks_[b].p + at;
+                if (at + kPitch * (kCellsAtOnce - 1) + kCellTaps < blocks_[b].count) p = blocks_[b].p + at;
                 break;
             }
         }
@@ -942,7 +1019,7 @@ class VideoDecoder {
             int32_t cc, cs;
             if (p)
                 sum_steps<kCellTaps>(p + kPitch * (k - low), taps, cc, cs);
-            else if (!steps<kCellTaps>(job.first + 2 * kCellValues * k, taps, cc, cs))
+            else if (!steps<kCellTaps>(job.first + kPitch * k, taps, cc, cs))
                 return false;
             if (job.flat[k >= kChromaCells / 2] & (1u << (k % (kChromaCells / 2)))) {
                 int32_t u = static_cast<int32_t>((static_cast<int64_t>(cc) * job.uc + static_cast<int64_t>(cs) * job.us) >> 20);

@@ -49,7 +49,17 @@ constexpr uint32_t kWideStepQ16 = 53895;
 
 /* How many pixels of a row each cell colours, left to right: the small
  * picture (240 pixels, one per value) or the wide one. */
-inline void cell_runs(const bool wide, const size_t pixels, uint8_t* const runs) {
+/* Where the functions that are not inlined go. An external app names a
+ * section of its own image here, so that they take none of the firmware's
+ * flash. Every function that calls one of them must be marked as well, or
+ * always be inlined: left in the flash it would call the app's image at the
+ * address it was linked for, not where it was loaded. That is why Palette
+ * has no constructor: std::make_unique<Palette>() is not the app's code. */
+#ifndef FPV_CODE
+#define FPV_CODE
+#endif
+
+FPV_CODE inline void cell_runs(const bool wide, const size_t pixels, uint8_t* const runs) {
     for (size_t c = 0; c < kChromaCells; c++) runs[c] = 0;
     uint32_t at = kWideStepQ16 / 2;
     for (size_t x = 0; x < pixels; x++) {
@@ -66,7 +76,8 @@ inline void cell_runs(const bool wide, const size_t pixels, uint8_t* const runs)
  * 5.6 kB. */
 class Palette {
    public:
-    Palette() {
+    /* Fills the tables: once, before anything else is asked of it. */
+    FPV_CODE void build() {
         /* A colour channel with y + d anywhere in -256 .. 511. */
         for (int32_t i = 0; i < kSpan; i++) {
             int32_t v = i - kReach;

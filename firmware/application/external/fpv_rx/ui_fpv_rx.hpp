@@ -33,6 +33,9 @@
 #include <memory>
 #include <string>
 
+/* The fpv:: functions that are not inlined belong in this app's image. */
+#define FPV_CODE __attribute__((section(".text.ui_external_app_fpv_rx_fpv")))
+
 #include "app_settings.hpp"
 #include "baseband_api.hpp"
 #include "fpv_auto.hpp"
@@ -122,6 +125,7 @@ class FpvRxView : public View {
     void auto_step(const FpvRxFrameMessage& message);
     void tune_fine();
     void ram_code_make();
+    void palette_make();
     using RowLoop = void (*)(fpv::RowJob*);
 
     /* The scan: every channel in turn, the strongest one kept if it turns

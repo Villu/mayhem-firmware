@@ -178,7 +178,7 @@ FpvRxView::FpvRxView(NavigationView& nav)
     fpv::cell_runs(false, FpvRxRows::small_width, runs_small_);
     fpv::cell_runs(true, FpvRxRows::wide_width, runs_wide_);
     field_colour.set_by_value(colour_ ? 1 : 0);
-    if (colour_) palette_ = std::make_unique<fpv::Palette>();
+    if (colour_) palette_make();
     field_colour.on_change = [this](size_t, OptionsField::value_t v) {
         set_colour(v != 0);
     };
@@ -257,7 +257,7 @@ void FpvRxView::open_full() {
  * that arrives with colour while there are none is drawn grey. */
 void FpvRxView::set_colour(const bool on) {
     colour_ = on ? 1 : 0;
-    if (on && !palette_) palette_ = std::make_unique<fpv::Palette>();
+    if (on && !palette_) palette_make();
     send_config();
     if (!on) palette_.reset();
 }
@@ -402,6 +402,11 @@ static_assert(sizeof(ui::Color) == sizeof(uint16_t), "a pixel is 16 bits");
  * they are run, and what they need to know of the LCD's wiring: its data on
  * GPIO port 3, masked to the eight lines, and WR on GPIO1[10], as
  * portapack::IO has them (lcd_write_data). */
+void FpvRxView::palette_make() {
+    palette_ = std::make_unique<fpv::Palette>();
+    palette_->build();
+}
+
 void FpvRxView::ram_code_make() {
     const auto head = reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(&fpv::ram_code) & ~uintptr_t{1});
     const size_t words = (head[0] + 3) / 4;

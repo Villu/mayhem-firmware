@@ -29,6 +29,10 @@
 
 #include <cstdint>
 
+#ifndef FPV_CODE
+#define FPV_CODE /* see fpv_colour.hpp */
+#endif
+
 namespace fpv {
 
 /* Fine tuning. The decoder reads frequencies up to 5 MHz either side of the
@@ -50,7 +54,7 @@ class AutoTune {
     static constexpr uint8_t kLostMost = 30;   /* without a picture after a step: take it back */
 
     /* A new frequency was set: start from it. */
-    void reset() {
+    FPV_CODE void reset() {
         fine_ = 0;
         pending_ = 0;
         stepped_ = 0;
@@ -66,7 +70,7 @@ class AutoTune {
     /* One set of figures. locked: there is a picture; mid_khz: the middle of
      * its swing against the tuned frequency, sync counted as the low end.
      * True when fine_khz() has changed. */
-    bool update(const bool locked, const int32_t mid_khz) {
+    FPV_CODE bool update(const bool locked, const int32_t mid_khz) {
         if (wait_) {
             wait_--;
             return false;
@@ -124,7 +128,7 @@ class AutoTune {
     }
 
    private:
-    bool step_by(const int32_t err) {
+    FPV_CODE bool step_by(const int32_t err) {
         const int32_t most = known_ ? kStepMost : kStepFirst;
         const int32_t step = err > most ? most : err < -most ? -most
                                                              : err;
@@ -165,7 +169,7 @@ class AutoGain {
     static constexpr uint8_t kAverage = 8;
     static constexpr uint8_t kSettle = 3;
 
-    void reset() {
+    FPV_CODE void reset() {
         sum_ = 0;
         n_ = 0;
         wait_ = kSettle;
@@ -175,7 +179,7 @@ class AutoGain {
      * signal is 40 to 90 high (3.5 dB either side of the aim: it comes and
      * goes by that much as a drone moves), else brought to within 1 dB of
      * the aim, 16 dB at once at most. */
-    int32_t update(const uint32_t power, const int32_t vga) {
+    FPV_CODE int32_t update(const uint32_t power, const int32_t vga) {
         if (wait_) {
             wait_--;
             return vga;
