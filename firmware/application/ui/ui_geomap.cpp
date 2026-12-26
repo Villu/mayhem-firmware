@@ -269,21 +269,52 @@ GeoMap::GeoMap(Rect parent_rect)
 // Not operator new: this firmware's new panics with "Out of Memory" rather than
 // returning null, and a map that cannot have its tiles is meant to show the plain
 // world map, not stop the device.
+//
+// A cache is only kept (nine slots, or four) where the heap can spare it: another
+// TileCacheSpare bytes must be there in one piece afterwards. Where it cannot (the
+// Mesh app has about 4 kB in all with the map open, and goes on taking messages
+// underneath it), one slot is borrowed for the length of a redraw and given back by
+// release_tiles(): nothing else runs on this thread meanwhile, and between redraws
+// the map then holds no more than it did without tiles. TileOpenRoom is what opening
+// a tile takes besides the slot (FatFs asks for a 512-byte name buffer per open).
+// With no slot at all paint() falls back to the world map.
+static constexpr size_t TileCacheSpare = 4096;
+static constexpr size_t TileOpenRoom = 768;
+
 void GeoMap::ensure_tiles() {
     if (tiles_) return;
-    void* const p = chHeapAlloc(0x0, sizeof(BMPFileCache::Slot) * TileCacheSlots);
-    if (!p) return;
-    tiles_ = static_cast<BMPFileCache::Slot*>(p);
-    for (size_t i = 0; i < TileCacheSlots; ++i) new (&tiles_[i]) BMPFileCache::Slot{};
-    bind_tiles(tiles_, TileCacheSlots);
+    for (const size_t n : {TileCacheSlots, size_t{4}, size_t{1}}) {
+        void* const p = chHeapAlloc(0x0, sizeof(BMPFileCache::Slot) * n);
+        if (!p) continue;
+        void* const spare = chHeapAlloc(0x0, n > 1 ? TileCacheSpare : TileOpenRoom);
+        if (!spare) {
+            chHeapFree(p);
+            continue;
+        }
+        chHeapFree(spare);
+        tiles_ = static_cast<BMPFileCache::Slot*>(p);
+        tile_slots_ = n;
+        for (size_t i = 0; i < n; ++i) new (&tiles_[i]) BMPFileCache::Slot{};
+        bind_tiles(tiles_, n);
+        return;
+    }
+}
+
+void GeoMap::release_tiles() {
+    if (tile_slots_ == 1) free_tiles();
+}
+
+void GeoMap::free_tiles() {
+    if (!tiles_) return;
+    bind_tiles(nullptr, 0);  // the base must not look at slots that are gone
+    for (size_t i = 0; i < tile_slots_; ++i) tiles_[i].~Slot();
+    chHeapFree(tiles_);
+    tiles_ = nullptr;
+    tile_slots_ = 0;
 }
 
 GeoMap::~GeoMap() {
-    if (!tiles_) return;
-    bind_tiles(nullptr, 0);  // the base must not look at slots that are gone
-    for (size_t i = 0; i < TileCacheSlots; ++i) tiles_[i].~Slot();
-    chHeapFree(tiles_);
-    tiles_ = nullptr;
+    free_tiles();
 }
 
 GeoMapBase::GeoMapBase(Rect parent_rect)
@@ -797,10 +828,44 @@ bool GeoMapBase::draw_osm_file(int zoom, int tile_x, int tile_y, int relative_x,
     }
 
     if (!bmp || !bmp->is_loaded()) {
-        // Draw an error rectangle using the calculated clipped dimensions
-        ui::Rect error_rect{{dest_x + r.left(), dest_y + r.top()}, {clip_w, clip_h}};
-        display.fill_rectangle(error_rect, Theme::getInstance()->bg_darkest->background);
-        return false;
+        // No such tile. Map sets leave out a tile that is one flat colour (open sea,
+        // empty land), and a set may simply stop at this zoom here: either way the
+        // nearest coarser tile that is there holds this area, so draw it from that,
+        // magnified.
+        int dz = 0;
+        bmp = nullptr;
+        while (dz < zoom && !bmp) {
+            ++dz;
+            bmp = bmp_cache.get(zoom - dz, tile_x >> dz, tile_y >> dz);
+            if (bmp && !bmp->is_loaded()) bmp = nullptr;
+        }
+        if (!bmp) {
+            ui::Rect error_rect{{dest_x + r.left(), dest_y + r.top()}, {clip_w, clip_h}};
+            display.fill_rectangle(error_rect, Theme::getInstance()->bg_darkest->background);
+            return false;
+        }
+        // This tile's corner inside the coarser one, in this zoom's pixels.
+        const int base_x = (tile_x & ((1 << dz) - 1)) * TILE_SIZE + src_x;
+        const int base_y = (tile_y & ((1 << dz) - 1)) * TILE_SIZE + src_y;
+        const int first_x = base_x >> dz;
+        const int count_x = ((base_x + clip_w - 1) >> dz) - first_x + 1;
+        map_line_buffer.resize(clip_w);
+        int have_row = -1;
+        const bool up = bmp->is_bottomup();  // read the file front to back
+        for (int n = 0; n < clip_h; ++n) {
+            const int y = up ? clip_h - 1 - n : n;
+            const int source_row = (base_y + y) >> dz;
+            if (source_row != have_row) {
+                have_row = source_row;
+                bmp->seek(first_x, source_row);
+                bmp->read_next_px_cnt(map_line_buffer.data(), count_x, false);
+                // Spread in place, from the end: a pixel's source is never to its right.
+                for (int i = clip_w - 1; i >= 0; --i)
+                    map_line_buffer[i] = map_line_buffer[((base_x + i) >> dz) - first_x];
+            }
+            display.draw_pixels({dest_x + r.left(), dest_y + y + r.top(), clip_w, 1}, map_line_buffer);
+        }
+        return true;
     }
 
     map_line_buffer.resize(clip_w);
@@ -828,6 +893,21 @@ bool GeoMapBase::draw_osm_file(int zoom, int tile_x, int tile_y, int relative_x,
 void GeoMapBase::paint(Painter& painter) {
     const auto r = screen_rect();
     int32_t zoom_seek_x, zoom_seek_y;
+
+    if (use_osm && redraw_map) {
+        ensure_tiles();
+        if (!bmp_cache.has_storage()) {
+            // No memory for even one tile: the world map, not a black screen. The corner
+            // switch goes with it, there is nothing to switch to.
+            has_osm = use_osm = false;
+            map_visible = map_opened;
+            move(lon_, lat_);
+            redraw_map = true;
+        } else if (!osm_zoom_set_) {
+            set_osm_max_zoom();
+            osm_zoom_set_ = true;
+        }
+    }
 
     if (!use_osm) {
         map_line_buffer.resize(r.width());
@@ -915,6 +995,7 @@ void GeoMapBase::paint(Painter& painter) {
                         }
                     }
                 }
+                release_tiles();
             }
 
         } else {

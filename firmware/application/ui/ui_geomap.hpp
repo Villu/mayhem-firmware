@@ -162,6 +162,8 @@ class BMPFileCache {
         }
     }
 
+    bool has_storage() const { return count_ > 0; }
+
    private:
     friend class GeoMapBase;
 
@@ -480,6 +482,8 @@ class GeoMapBase : public Widget {
     // Called before a tile is looked up, for a map whose tile cache is not there until
     // a tile is wanted (GeoMap). bind_tiles() is how it hands the storage over.
     virtual void ensure_tiles() {}
+    // Called after a redraw, for a map that only borrowed its tile storage for it.
+    virtual void release_tiles() {}
     void bind_tiles(BMPFileCache::Slot* tiles, size_t tile_count) { bmp_cache.bind_storage(tiles, tile_count); }
 
    private:
@@ -512,6 +516,10 @@ class GeoMapBase : public Widget {
 
     uint8_t map_osm_zoom{5};
     uint8_t map_osm_real_zoom{5};
+    // False until the zoom that has a tile under the centre has been looked up. move()
+    // only does that when the position changes, and a map opened at 0 N 0 E (no fix yet)
+    // never changes it: such a map stayed black, asking for zoom 5 tiles that are not there.
+    bool osm_zoom_set_{false};
     double viewport_top_left_px = 0;
     double viewport_top_left_py = 0;
 
@@ -569,15 +577,21 @@ class GeoMap : public GeoMapBase {
 
    protected:
     void ensure_tiles() override;
+    void release_tiles() override;
 
    private:
+    void free_tiles();
+
     // Nine slots, each holding an open BMPFile with its own 512-byte FatFs sector
     // buffer: about 5.7 kB, which would sit inside every GeoMapView whether or not
     // there are any OSM tiles to put in it. On a device with 43 kB of heap that is a
     // lot to spend on a feature the card may not carry, and the Mesh app keeps a block
     // the size of this view in reserve. Taken from the heap at the first tile request
-    // instead, and given back with the map.
+    // instead, and given back with the map. Four slots when nine cannot be spared, and
+    // where even those cannot, a single one for the length of each redraw (see
+    // ensure_tiles()): a tile's file is then opened again every time it is drawn.
     BMPFileCache::Slot* tiles_{nullptr};
+    size_t tile_slots_{0};
     std::array<GeoMarker, NumMarkerListElements> markers_{};
 };
 
